@@ -415,7 +415,7 @@ class GpuArrowPythonRunner(
         Utils.tryWithSafeFinally {
           val start = System.currentTimeMillis()
           var batches = 0
-          var rows = 0
+          var rows: Long = 0L
           while(inputIterator.hasNext) {
             val table = withResource(inputIterator.next()) { nextBatch =>
               GpuColumnVector.from(nextBatch)
