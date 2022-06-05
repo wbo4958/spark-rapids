@@ -415,6 +415,7 @@ class GpuArrowPythonRunner(
         Utils.tryWithSafeFinally {
           val start = System.currentTimeMillis()
           var batches = 0
+          var rows = 0
           while(inputIterator.hasNext) {
             val table = withResource(inputIterator.next()) { nextBatch =>
               GpuColumnVector.from(nextBatch)
@@ -422,12 +423,14 @@ class GpuArrowPythonRunner(
             withResource(new NvtxRange("write python batch", NvtxColor.DARK_GREEN)) { _ =>
               // The callback will handle closing table and releasing the semaphore
               writer.write(table)
+              rows += table.getRowCount
             }
             batches += 1
           }
 
           val during = System.currentTimeMillis() - start
-          println(s"bobby jvm batches = ${batches} write batches to python = ${during}")
+          println(s"bobby jvm write ${batches} batches total ${rows} rows to python. " +
+            s"time: ${during}")
           // The iterator can grab the semaphore even on an empty batch
           GpuSemaphore.releaseIfNecessary(TaskContext.get())
         } {
