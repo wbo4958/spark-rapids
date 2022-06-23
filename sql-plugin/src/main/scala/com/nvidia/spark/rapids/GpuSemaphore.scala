@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2020, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2022, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,13 +18,13 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.{ConcurrentHashMap, Semaphore}
 
-import ai.rapids.cudf.{NvtxColor, NvtxRange}
+import ai.rapids.cudf.{Cuda, NvtxColor, NvtxRange}
 import org.apache.commons.lang3.mutable.MutableInt
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 
-object GpuSemaphore {
+object GpuSemaphore extends Logging {
   private val enabled = {
     val propstr = System.getProperty("com.nvidia.spark.rapids.semaphore.enabled")
     if (propstr != null) {
@@ -84,6 +84,7 @@ object GpuSemaphore {
     if (enabled && context != null) {
       getInstance.releaseIfNecessary(context)
     }
+    logInfo("bobby releaseIfNecessary device id: " + Cuda.getDevice)
   }
 
   /**
@@ -104,6 +105,7 @@ private final class GpuSemaphore(tasksPerGpu: Int) extends Logging with Arm {
   private val activeTasks = new ConcurrentHashMap[Long, MutableInt]
 
   def acquireIfNecessary(context: TaskContext, waitMetric: GpuMetric): Unit = {
+    logInfo("bobby acquireIfNecessary before device id: " + Cuda.getDevice)
     withResource(new NvtxWithMetrics("Acquire GPU", NvtxColor.RED, waitMetric)) { _ =>
       val taskAttemptId = context.taskAttemptId()
       val refs = activeTasks.get(taskAttemptId)
@@ -120,6 +122,7 @@ private final class GpuSemaphore(tasksPerGpu: Int) extends Logging with Arm {
         GpuDeviceManager.initializeFromTask()
       }
     }
+    logInfo("bobby acquireIfNecessary after device id: " + Cuda.getDevice)
   }
 
   def releaseIfNecessary(context: TaskContext): Unit = {
