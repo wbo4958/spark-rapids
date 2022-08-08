@@ -15,10 +15,11 @@
  */
 package org.apache.spark.sql.rapids.execution.python
 
-import java.io.{DataOutputStream}
+import java.io.{DataOutputStream, File, FileOutputStream}
 import java.net.Socket
 
-import ai.rapids.cudf.{Table}
+import ai.rapids.cudf.{BufferType, Table}
+import com.nvidia.spark.rapids.jni.CudaIPC
 import com.nvidia.spark.rapids.{CudfColumn, GpuColumnVector, GpuMetric}
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
@@ -35,10 +36,27 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
+object GpuCudaIpcUtils {
+
+  def debug(table: Table): Unit = {
+    val cv = table.getColumn(0)
+    val ptr = cv.getDeviceBufferFor(BufferType.DATA).getAddress();
+    val handle = CudaIPC.getCudaIpcMemHandle(ptr);
+
+    val file = new File("/tmp/cuda.ipc")
+    if (file.exists) file.delete
+
+    val fileOutputStream = new FileOutputStream(file)
+    fileOutputStream.write(handle)
+    fileOutputStream.close()
+
+    Thread.sleep(1000000000)
+  }
+}
 /**
  * Similar to `PythonUDFRunner`, but exchange data with Python worker via Arrow stream.
  */
-class GpuArrowCudaIcEvalPythonExec(
+class GpuArrowCudaIpcEvalPythonExec(
   funcs: Seq[ChainedPythonFunctions],
   evalType: Int,
   argOffsets: Array[Array[Int]],

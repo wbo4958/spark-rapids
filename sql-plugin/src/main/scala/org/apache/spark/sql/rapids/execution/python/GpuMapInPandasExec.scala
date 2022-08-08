@@ -125,7 +125,7 @@ case class GpuMapInPandasExec(
         val itr = if (rebatching) rebatchingIterator else contextAwareIter
 
         val pyInputSchema = pyInputTypes
-        (itr, new GpuArrowCudaIcEvalPythonExec(
+        (itr, new GpuArrowCudaIpcEvalPythonExec(
           chainedFunc,
           PythonEvalType.SQL_MAP_PANDAS_ITER_UDF,
           argOffsets,
