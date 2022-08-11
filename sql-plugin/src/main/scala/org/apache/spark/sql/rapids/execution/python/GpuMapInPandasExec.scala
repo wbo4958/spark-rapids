@@ -141,7 +141,8 @@ case class GpuMapInPandasExec(
           // and columns.
           // Then try to read as many as possible by specifying `minReadTargetBatchSize` as
           // `Int.MaxValue` here.
-          Int.MaxValue))
+          Int.MaxValue,
+          spillCallback))
       } else {
         val pyInputSchema = StructType(StructField("in_struct", pyInputTypes) :: Nil)
         val iter = rebatchingIterator.map { batch =>

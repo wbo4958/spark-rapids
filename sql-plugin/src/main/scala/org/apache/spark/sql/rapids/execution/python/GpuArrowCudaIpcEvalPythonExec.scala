@@ -18,9 +18,9 @@ package org.apache.spark.sql.rapids.execution.python
 import java.io.{DataOutputStream, File, FileOutputStream}
 import java.net.Socket
 
-import ai.rapids.cudf.{BufferType, Table}
+import ai.rapids.cudf._
+import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.jni.CudaIPC
-import com.nvidia.spark.rapids.{CudfColumn, GpuColumnVector, GpuMetric}
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
 
@@ -38,21 +38,67 @@ import org.apache.spark.util.Utils
 
 object GpuCudaIpcUtils {
 
-  def debug(table: Table): Unit = {
-    val cv = table.getColumn(0)
-    val ptr = cv.getDeviceBufferFor(BufferType.DATA).getAddress();
-    val handle = CudaIPC.getCudaIpcMemHandle(ptr);
+  def debug(batch: ColumnarBatch): Unit = {
+    val table = GpuColumnVector.from(batch)
+    debug(table)
+  }
 
+  def debug(table: Table): Unit = {
+    val debug_flag = new File("/tmp/debug-cuda-ipc")
+    if (!debug_flag.exists()) {
+      return
+    }
+
+    val cv = table.getColumn(0)
+    println(s"---------------------- for column 0")
+    val ptr = cv.getDeviceBufferFor(BufferType.DATA).getAddress();
+    CudaIPC.checkGpuMemory(ptr, cv.getRowCount.toInt)
+    val handle = CudaIPC.getCudaIpcMemHandle(ptr);
+    println("------------- please check /tmp/cuda.ipc")
     val file = new File("/tmp/cuda.ipc")
     if (file.exists) file.delete
-
     val fileOutputStream = new FileOutputStream(file)
     fileOutputStream.write(handle)
     fileOutputStream.close()
 
+    if (table.getNumberOfColumns > 1) {
+      val cv1 = table.getColumn(1)
+      println(s"---------------------- for column 1")
+      val ptr1 = cv1.getDeviceBufferFor(BufferType.DATA).getAddress();
+      CudaIPC.checkGpuMemory(ptr1, cv1.getRowCount.toInt)
+      println(s"------------- the distance between ptr and ptr1: ${ptr1 - ptr}")
+      println("------------- please check /tmp/cuda.ipc1")
+      val handle1 = CudaIPC.getCudaIpcMemHandle(ptr1);
+      val file1 = new File("/tmp/cuda.ipc1")
+      if (file1.exists) file1.delete
+      val fileOutputStream1 = new FileOutputStream(file1)
+      fileOutputStream1.write(handle1)
+      fileOutputStream1.close()
+    }
+
     Thread.sleep(1000000000)
   }
 }
+
+class CudaIpcIterator(
+    wrapped: Iterator[ColumnarBatch],
+    spillCallback: SpillCallback)
+    extends Iterator[ContiguousTable] with Arm {
+
+  override def hasNext: Boolean = wrapped.hasNext
+
+  override def next(): ContiguousTable = {
+    GpuSemaphore.acquireIfNecessary(TaskContext.get(), spillCallback.semaphoreWaitTime)
+    withResource(wrapped.next()) { batch =>
+      withResource(GpuColumnVector.from(batch)) { table =>
+        val split = table.contiguousSplit()
+        assert(split.length == 1)
+        split(0)
+      }
+    }
+  }
+}
+
 /**
  * Similar to `PythonUDFRunner`, but exchange data with Python worker via Arrow stream.
  */
@@ -67,7 +113,8 @@ class GpuArrowCudaIpcEvalPythonExec(
   semWait: GpuMetric,
   onDataWriteFinished: () => Unit,
   pythonOutSchema: StructType,
-  minReadTargetBatchSize: Int = 1)
+  minReadTargetBatchSize: Int = 1,
+  spillBack: SpillCallback)
   extends GpuArrowPythonRunner(funcs, evalType, argOffsets, pythonInSchema,
     timeZoneId, conf, batchSize, semWait, onDataWriteFinished,
     pythonOutSchema, minReadTargetBatchSize) {
@@ -111,8 +158,7 @@ class GpuArrowCudaIpcEvalPythonExec(
         // TODO, we don't support nested types
         val stringSchema = StructType(
           StructField("in_struct", StructType(
-            pythonInSchema.map(f => StructField(f.name, StringType, f.nullable)))
-          ) :: Nil)
+            new StructField("json", StringType, false) :: Nil)) :: Nil)
         val arrowSchema = ArrowUtils.toArrowSchema(stringSchema, timeZoneId)
         val allocator = ArrowUtils.rootAllocator.newChildAllocator(
           s"stdout writer for $pythonExec", 0, Long.MaxValue)
@@ -123,27 +169,36 @@ class GpuArrowCudaIpcEvalPythonExec(
           val writer = new ArrowStreamWriter(root, null, dataOut)
           writer.start()
 
-          while (inputIterator.hasNext) {
-            val table = withResource(inputIterator.next()) { nextBatch =>
-              val table = GpuColumnVector.from(nextBatch)
-              val cv = table.getColumn(0)
-//              CudaIPC.checkGpuMemory(
-//                cv.getDeviceBufferFor(BufferType.DATA).getAddress, table.getRowCount.toInt)
-              val hostCv = cv.copyToHost()
-              println(s"xxx = ${hostCv.getInt(0)} ${hostCv.getInt(1)} ${hostCv.getInt(2)}")
-              val cv1 = table.getColumn(1)
-              val hostCv1 = cv1.copyToHost()
-//              CudaIPC.checkGpuMemory(
-//                cv1.getDeviceBufferFor(BufferType.DATA).getAddress, table.getRowCount.toInt)
-              println(s"xxx = ${hostCv1.getInt(0)} ${hostCv1.getInt(1)} ${hostCv1.getInt(2)}")
-//              CudaIPC.cudaDeviceSynchronize()
-              table
-            }
+          val itr = new CudaIpcIterator(inputIterator, spillBack)
 
-            val columnIpcInfo: Array[Any] = getTableIpcInfo(table)
-            val finalIpcs: Array[Any] = columnIpcInfo.map(col =>
-              UTF8String.fromString(col.toString))
-            val genericInternalRow = new GenericInternalRow(finalIpcs)
+          while (itr.hasNext) {
+
+
+//            val table = withResource(inputIterator.next()) { nextBatch =>
+//              val table = GpuColumnVector.from(nextBatch)
+//              val cv = table.getColumn(0)
+//              val hostCv = cv.copyToHost()
+//              println(s"xxx = ${hostCv.getInt(0)} ${hostCv.getInt(1)} ${hostCv.getInt(2)}")
+//              val cv1 = table.getColumn(1)
+//              val hostCv1 = cv1.copyToHost()
+//              println(s"xxx = ${hostCv1.getInt(0)} ${hostCv1.getInt(1)} ${hostCv1.getInt(2)}")
+//              //              CudaIPC.cudaDeviceSynchronize()
+//              table
+//            }
+//
+//            val columnIpcInfo: Array[Any] = getTableIpcInfo(table)
+//            val finalIpcs: Array[Any] = columnIpcInfo.map(col =>
+//              UTF8String.fromString(col.toString))
+
+
+            val contiguousTable = itr.next()
+            val packedColumns = PackedColumns.parseSerializedColumns(
+              contiguousTable.getMetadataDirectBuffer,
+              contiguousTable.getBuffer.getAddress,
+              contiguousTable.getRowCount)
+
+            val jsons: Array[Any] = Array(UTF8String.fromString(packedColumns.getJson))
+            val genericInternalRow = new GenericInternalRow(jsons)
             arrowWriter.write(InternalRow(genericInternalRow))
             arrowWriter.finish()
             writer.writeBatch()
