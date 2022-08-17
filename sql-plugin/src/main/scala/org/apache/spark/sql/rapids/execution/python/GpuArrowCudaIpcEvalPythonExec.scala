@@ -81,9 +81,9 @@ object GpuCudaIpcUtils {
 }
 
 class CudaIpcIterator(
-    wrapped: Iterator[ColumnarBatch],
-    spillCallback: SpillCallback)
-    extends Iterator[ContiguousTable] with Arm {
+  wrapped: Iterator[ColumnarBatch],
+  spillCallback: SpillCallback)
+  extends Iterator[ContiguousTable] with Arm {
 
   override def hasNext: Boolean = wrapped.hasNext
 
@@ -145,21 +145,22 @@ class GpuArrowCudaIpcEvalPythonExec(
         PythonUDFRunner.writeUDFs(dataOut, funcs, argOffsets)
       }
 
-      private def getTableIpcInfo(table: Table): Array[Any] = {
-        val columnIpcInfo = new Array[Any](table.getNumberOfColumns)
-        for (i <- 0 until table.getNumberOfColumns) {
-          columnIpcInfo(i) = CudfColumn.from(table.getColumn(i)).getArrayInterfaceJson
-        }
-        columnIpcInfo
-      }
-
       protected override def writeIteratorToStream(dataOut: DataOutputStream): Unit = {
         // create schema with all string types
         // TODO, we don't support nested types
         val stringSchema = StructType(
           StructField("in_struct", StructType(
             new StructField("json", StringType, false) :: Nil)) :: Nil)
-        val arrowSchema = ArrowUtils.toArrowSchema(stringSchema, timeZoneId)
+
+        val binarySchema = StructType(
+          StructField("in_struct",
+            StructType(
+              Seq(StructField("metadata", BinaryType, false),
+                StructField("ipchandle", BinaryType, false)))
+          ) :: Nil)
+
+        val arrowSchema = ArrowUtils.toArrowSchema(binarySchema, timeZoneId)
+
         val allocator = ArrowUtils.rootAllocator.newChildAllocator(
           s"stdout writer for $pythonExec", 0, Long.MaxValue)
         val root = VectorSchemaRoot.create(arrowSchema, allocator)
@@ -173,32 +174,23 @@ class GpuArrowCudaIpcEvalPythonExec(
 
           while (itr.hasNext) {
 
-
-//            val table = withResource(inputIterator.next()) { nextBatch =>
-//              val table = GpuColumnVector.from(nextBatch)
-//              val cv = table.getColumn(0)
-//              val hostCv = cv.copyToHost()
-//              println(s"xxx = ${hostCv.getInt(0)} ${hostCv.getInt(1)} ${hostCv.getInt(2)}")
-//              val cv1 = table.getColumn(1)
-//              val hostCv1 = cv1.copyToHost()
-//              println(s"xxx = ${hostCv1.getInt(0)} ${hostCv1.getInt(1)} ${hostCv1.getInt(2)}")
-//              //              CudaIPC.cudaDeviceSynchronize()
-//              table
-//            }
-//
-//            val columnIpcInfo: Array[Any] = getTableIpcInfo(table)
-//            val finalIpcs: Array[Any] = columnIpcInfo.map(col =>
-//              UTF8String.fromString(col.toString))
-
-
             val contiguousTable = itr.next()
+
             val packedColumns = PackedColumns.parseSerializedColumns(
               contiguousTable.getMetadataDirectBuffer,
               contiguousTable.getBuffer.getAddress,
               contiguousTable.getRowCount)
 
             val jsons: Array[Any] = Array(UTF8String.fromString(packedColumns.getJson))
-            val genericInternalRow = new GenericInternalRow(jsons)
+
+
+            val metadataByteBuffer = contiguousTable.getMetadataDirectBuffer
+            val metadataBytes = new Array[Byte](metadataByteBuffer.remaining());
+            metadataByteBuffer.get(metadataBytes)
+
+            val ipcHandle = CudaIPC.getCudaIpcMemHandle(contiguousTable.getBuffer.getAddress)
+            val genericInternalRow = new GenericInternalRow(Array[Any](metadataBytes, ipcHandle))
+
             arrowWriter.write(InternalRow(genericInternalRow))
             arrowWriter.finish()
             writer.writeBatch()
