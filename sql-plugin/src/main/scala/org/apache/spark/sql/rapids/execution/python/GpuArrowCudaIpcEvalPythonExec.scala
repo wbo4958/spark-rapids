@@ -33,7 +33,6 @@ import org.apache.spark.sql.execution.python.PythonUDFRunner
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
 object GpuCudaIpcUtils {
@@ -155,9 +154,7 @@ class GpuArrowCudaIpcEvalPythonExec(
         val binarySchema = StructType(
           StructField("in_struct",
             StructType(
-              Seq(StructField("metadata", BinaryType, false),
-                StructField("ipchandle", BinaryType, false)))
-          ) :: Nil)
+              StructField("ipcMessage", BinaryType, false) :: Nil)) :: Nil)
 
         val arrowSchema = ArrowUtils.toArrowSchema(binarySchema, timeZoneId)
 
@@ -165,36 +162,47 @@ class GpuArrowCudaIpcEvalPythonExec(
           s"stdout writer for $pythonExec", 0, Long.MaxValue)
         val root = VectorSchemaRoot.create(arrowSchema, allocator)
 
+        val ipcNames = pythonInSchema.names
+
         Utils.tryWithSafeFinally {
           val arrowWriter = ArrowWriter.create(root)
           val writer = new ArrowStreamWriter(root, null, dataOut)
           writer.start()
 
-          val itr = new CudaIpcIterator(inputIterator, spillBack)
+//          val itr = new CudaIpcIterator(inputIterator, spillBack)
+          val itr = inputIterator
 
           while (itr.hasNext) {
 
-            val contiguousTable = itr.next()
+            withResource(itr.next()) { columnBatch =>
+              val table = GpuColumnVector.from(columnBatch)
+              val option = IPCWriterOptions.builder().withColumnNames(ipcNames: _*).build()
+              val ipcMessage = table.exportIPC(option)
+              val genericInternalRow = new GenericInternalRow(Array[Any](ipcMessage.getMessage))
+              arrowWriter.write(InternalRow(genericInternalRow))
+              arrowWriter.finish()
+              writer.writeBatch()
+              arrowWriter.reset()
+            }
 
-            val packedColumns = PackedColumns.parseSerializedColumns(
-              contiguousTable.getMetadataDirectBuffer,
-              contiguousTable.getBuffer.getAddress,
-              contiguousTable.getRowCount)
+//            val packedColumns = PackedColumns.parseSerializedColumns(
+//              contiguousTable.getMetadataDirectBuffer,
+//              contiguousTable.getBuffer.getAddress,
+//              contiguousTable.getRowCount)
+//
+//            val jsons: Array[Any] = Array(UTF8String.fromString(packedColumns.getJson))
 
-            val jsons: Array[Any] = Array(UTF8String.fromString(packedColumns.getJson))
-
-
-            val metadataByteBuffer = contiguousTable.getMetadataDirectBuffer
-            val metadataBytes = new Array[Byte](metadataByteBuffer.remaining());
-            metadataByteBuffer.get(metadataBytes)
-
-            val ipcHandle = CudaIPC.getCudaIpcMemHandle(contiguousTable.getBuffer.getAddress)
-            val genericInternalRow = new GenericInternalRow(Array[Any](metadataBytes, ipcHandle))
-
-            arrowWriter.write(InternalRow(genericInternalRow))
-            arrowWriter.finish()
-            writer.writeBatch()
-            arrowWriter.reset()
+//            val metadataByteBuffer = contiguousTable.getMetadataDirectBuffer
+//            val metadataBytes = new Array[Byte](metadataByteBuffer.remaining());
+//            metadataByteBuffer.get(metadataBytes)
+//
+//            val ipcHandle = CudaIPC.getCudaIpcMemHandle(contiguousTable.getBuffer.getAddress)
+//            val genericInternalRow = new GenericInternalRow(Array[Any](metadataBytes, ipcHandle))
+//
+//            arrowWriter.write(InternalRow(genericInternalRow))
+//            arrowWriter.finish()
+//            writer.writeBatch()
+//            arrowWriter.reset()
           }
           // end writes footer to the output stream and doesn't clean any resources.
           // It could throw exception if the output stream is closed, so it should be
