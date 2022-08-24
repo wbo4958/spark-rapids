@@ -24,7 +24,7 @@ import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
 
 import org.apache.spark.{SparkEnv, TaskContext}
-import org.apache.spark.api.python.{ChainedPythonFunctions, PythonRDD}
+import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType, PythonRDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.execution.arrow.ArrowWriter
@@ -37,7 +37,7 @@ import org.apache.spark.util.Utils
 /**
  * Similar to `PythonUDFRunner`, but exchange data with Python worker via Arrow stream.
  */
-class GpuArrowCudaIpcEvalPythonExec(
+class GpuArrowCudaIpcPythonRunner(
     funcs: Seq[ChainedPythonFunctions],
     evalType: Int,
     argOffsets: Array[Array[Int]],
@@ -48,8 +48,7 @@ class GpuArrowCudaIpcEvalPythonExec(
     semWait: GpuMetric,
     onDataWriteFinished: () => Unit,
     pythonOutSchema: StructType,
-    minReadTargetBatchSize: Int = 1,
-    spillBack: SpillCallback)
+    minReadTargetBatchSize: Int = 1)
   extends GpuArrowPythonRunner(funcs, evalType, argOffsets, pythonInSchema,
     timeZoneId, conf, batchSize, semWait, onDataWriteFinished,
     pythonOutSchema, minReadTargetBatchSize) {
@@ -130,3 +129,57 @@ class GpuArrowCudaIpcEvalPythonExec(
   }
 
 }
+
+object GpuArrowPythonRunnerChooser {
+  def apply(
+      zeroCopy: Boolean,
+      funcs: Seq[ChainedPythonFunctions],
+      argOffsets: Array[Array[Int]],
+      pythonInSchema: StructType,
+      timeZoneId: String,
+      conf: Map[String, String],
+      batchSize: Long,
+      semWait: GpuMetric,
+      onDataWriteFinished: () => Unit,
+      pythonOutSchema: StructType,
+      minReadTargetBatchSize: Int = 1): GpuArrowPythonRunner = {
+    if (zeroCopy) {
+      new GpuArrowCudaIpcPythonRunner(
+        funcs,
+        PythonEvalType.SQL_MAP_PANDAS_ITER_UDF,
+        argOffsets,
+        pythonInSchema,
+        timeZoneId,
+        conf,
+        batchSize,
+        semWait,
+        onDataWriteFinished,
+        pythonOutSchema,
+        // We can not assert the result batch from Python has the same row number with the
+        // input batch. Because Map Pandas UDF allows the output of arbitrary length
+        // and columns.
+        // Then try to read as many as possible by specifying `minReadTargetBatchSize` as
+        // `Int.MaxValue` here.
+        Int.MaxValue)
+    } else {
+      new GpuArrowPythonRunner(
+        funcs,
+        PythonEvalType.SQL_MAP_PANDAS_ITER_UDF,
+        argOffsets,
+        pythonInSchema,
+        timeZoneId,
+        conf,
+        batchSize,
+        semWait,
+        onDataWriteFinished,
+        pythonOutSchema,
+        // We can not assert the result batch from Python has the same row number with the
+        // input batch. Because Map Pandas UDF allows the output of arbitrary length
+        // and columns.
+        // Then try to read as many as possible by specifying `minReadTargetBatchSize` as
+        // `Int.MaxValue` here.
+        Int.MaxValue)
+    }
+  }
+}
+

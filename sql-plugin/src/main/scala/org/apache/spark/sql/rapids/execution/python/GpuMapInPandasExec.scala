@@ -22,7 +22,7 @@ import com.nvidia.spark.rapids.python.PythonWorkerSemaphore
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
-import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
+import org.apache.spark.api.python.{ChainedPythonFunctions}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, PythonUDF}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -120,12 +120,27 @@ case class GpuMapInPandasExec(
       val pythonOutputSchema = StructType(
         StructField("out_struct", StructType.fromAttributes(output)) :: Nil)
 
-      val (pyInputIterator, pyRunner) = if (isArrowZeroCopyEnabled) {
-        // TODO, try to wrap another iterator which not slicing based on rebatchingIterator.
-        val pyInputSchema = pyInputTypes
-        (rebatchingIterator, new GpuArrowCudaIpcEvalPythonExec(
+      val (pyInputIterator, pyInputSchema) = if (isArrowZeroCopyEnabled) {
+        (rebatchingIterator, pyInputTypes)
+      } else {
+        val iter = rebatchingIterator.map { batch =>
+          // Here we wrap it via another column so that Python sides understand it
+          // as a DataFrame.
+          withResource(batch) { b =>
+            val structColumn = cudf.ColumnVector.makeStruct(GpuColumnVector.extractBases(b): _*)
+            withResource(structColumn) { stColumn =>
+              val gpuColumn = GpuColumnVector.from(stColumn.incRefCount(), pyInputTypes)
+              new ColumnarBatch(Array(gpuColumn), b.numRows())
+            }
+          }
+        }
+        (iter, StructType(StructField("in_struct", pyInputTypes) :: Nil))
+      }
+
+      if (pyInputIterator.hasNext) {
+        val pyRunner = GpuArrowPythonRunnerChooser(
+          isArrowZeroCopyEnabled,
           chainedFunc,
-          PythonEvalType.SQL_MAP_PANDAS_ITER_UDF,
           argOffsets,
           pyInputSchema,
           sessionLocalTimeZone,
@@ -140,46 +155,14 @@ case class GpuMapInPandasExec(
           // Then try to read as many as possible by specifying `minReadTargetBatchSize` as
           // `Int.MaxValue` here.
           Int.MaxValue,
-          spillCallback))
-      } else {
-        val pyInputSchema = StructType(StructField("in_struct", pyInputTypes) :: Nil)
-        val iter = rebatchingIterator.map { batch =>
-          // Here we wrap it via another column so that Python sides understand it
-          // as a DataFrame.
-          withResource(batch) { b =>
-            val structColumn = cudf.ColumnVector.makeStruct(GpuColumnVector.extractBases(b): _*)
-            withResource(structColumn) { stColumn =>
-              val gpuColumn = GpuColumnVector.from(stColumn.incRefCount(), pyInputTypes)
-              new ColumnarBatch(Array(gpuColumn), b.numRows())
-            }
-          }
-        }
-        (iter, new GpuArrowPythonRunner(
-          chainedFunc,
-          PythonEvalType.SQL_MAP_PANDAS_ITER_UDF,
-          argOffsets,
-          pyInputSchema,
-          sessionLocalTimeZone,
-          pythonRunnerConf,
-          batchSize,
-          spillCallback.semaphoreWaitTime,
-          onDataWriteFinished = null,
-          pythonOutputSchema,
-          // We can not assert the result batch from Python has the same row number with the
-          // input batch. Because Map Pandas UDF allows the output of arbitrary length
-          // and columns.
-          // Then try to read as many as possible by specifying `minReadTargetBatchSize` as
-          // `Int.MaxValue` here.
-          Int.MaxValue))
-      }
-
-      if (pyInputIterator.hasNext) {
+        )
         executePython(pyInputIterator, output, pyRunner, mNumOutputRows, mNumOutputBatches)
+
       } else {
-        // Empty partition, return it directly
         inputIter
       }
     } // end of mapPartitionsInternal
   } // end of doExecuteColumnar
 
 }
+
