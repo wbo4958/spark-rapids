@@ -1024,6 +1024,8 @@ public class GpuColumnVector extends GpuColumnVectorBase {
 
   /**
    * Convert the table into host columns and return them, outside of a ColumnarBatch.
+   *
+   * @param table the table to convert
    * @param colType the types of the columns.
    */
   public static RapidsHostColumnVector[] extractHostColumns(Table table, DataType[] colType) {

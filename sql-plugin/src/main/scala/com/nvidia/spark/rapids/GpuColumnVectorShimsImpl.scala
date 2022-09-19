@@ -16,26 +16,14 @@
 
 package com.nvidia.spark.rapids
 
-import java.lang.reflect.Method
-
 import ai.rapids.cudf.Table
 
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnVector
 
-object GpuColumnVectorUtils {
-  lazy val extractHostColumnsMethod: Method = ShimLoader.loadGpuColumnVector()
-    .getDeclaredMethod("extractHostColumns", classOf[Table], classOf[Array[DataType]])
+class GpuColumnVectorShimsImpl extends GpuColumnVectorShims {
 
-  /**
-   * Extract the columns from a table and convert them to RapidsHostColumnVector.
-   * @param table to be extracted
-   * @param colType the column types
-   * @return an array of ColumnVector
-   */
   def extractHostColumns(table: Table, colType: Array[DataType]): Array[ColumnVector] = {
-    val columnVectors = extractHostColumnsMethod.invoke(null, table, colType)
-    columnVectors.asInstanceOf[Array[ColumnVector]]
+    GpuColumnVector.extractHostColumns(table, colType).toArray
   }
-
 }

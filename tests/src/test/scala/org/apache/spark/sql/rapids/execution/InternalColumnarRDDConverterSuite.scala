@@ -291,7 +291,7 @@ class InternalColumnarRDDConverterSuite extends SparkQueryCompareTestSuite {
     }, new SparkConf().set("spark.rapids.sql.test.allowedNonGpu", "DeserializeToObjectExec"))
   }
 
-  test("Extract RapidsHostColumnVector from GpuColumnVectorUtils") {
+  test("Extract RapidsHostColumnVector from GpuColumnVectorShims") {
     withGpuSparkSession(spark => {
       val rdd = ColumnarRdd(spark.range(10).toDF())
       val result = rdd.map(table => {

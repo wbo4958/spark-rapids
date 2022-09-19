@@ -414,7 +414,7 @@ object ShimLoader extends Logging {
     "com.nvidia.spark.rapids.shims.PlanShimsImpl"
   )
   
-  def loadGpuColumnVector(): Class[_] = {
-    loadClass("com.nvidia.spark.rapids.GpuColumnVector")
+  def newGpuColumnVectorShims(): GpuColumnVectorShims = {
+    newInstanceOf[GpuColumnVectorShims]("com.nvidia.spark.rapids.GpuColumnVectorShimsImpl")
   }
 }
