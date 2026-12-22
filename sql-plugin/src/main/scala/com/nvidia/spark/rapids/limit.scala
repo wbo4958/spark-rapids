@@ -258,9 +258,9 @@ object GpuTopN {
     }
   }
 
-  private[this] def sliceBatch(batch: ColumnarBatch, begin: Int, limit: Int): ColumnarBatch = {
-    val end = Math.min(limit, batch.numRows())
-    val start = Math.max(0, Math.min(begin, end))
+  private[this] def applyOffset(batch: ColumnarBatch, offset: Int): ColumnarBatch = {
+    val end = batch.numRows()
+    val start = Math.max(0, Math.min(offset, end))
     val numColumns = batch.numCols()
     closeOnExcept(new Array[ColumnVector](numColumns)) { columns =>
       val bases = GpuColumnVector.extractBases(batch)
@@ -272,23 +272,12 @@ object GpuTopN {
     }
   }
 
-  private[this] def takeN(batch: ColumnarBatch, count: Int): ColumnarBatch = {
-    sliceBatch(batch, 0, count)
-  }
-
-
-  private[this] def applyOffset(batch: ColumnarBatch, offset: Int): ColumnarBatch = {
-    sliceBatch(batch, offset, batch.numRows())
-  }
-
   def sortAndTakeNClose(limit: Int,
       sorter: GpuSorter,
       batch: ColumnarBatch,
       sortTime: GpuMetric): ColumnarBatch = {
     withResource(batch) { _ =>
-      withResource(sorter.fullySortBatch(batch, sortTime)) { sorted =>
-        takeN(sorted, limit)
-      }
+      sorter.sortAndTake(batch, limit, sortTime)
     }
   }
 
