@@ -1041,6 +1041,8 @@ abstract class BaseHashJoinIterator(
     }
   }
 
+  protected def probeFilter: Option[FilteredProbe] = None
+
   private def exactOutputRowCount(
       cb: LazySpillableColumnarBatch,
       backend: HashProbeBackend,
@@ -1048,7 +1050,8 @@ abstract class BaseHashJoinIterator(
     // If we have a cached backend we can get the exact output count of the hash operation.
     // This is an optional sizing optimization; for unsupported operations or on-demand backends
     // we fall back to None.
-    if (!backend.isCached || request.exactCountJoinType.isEmpty) {
+    // A cached backend would count unfiltered keys and pass the wrong size to cuDF.
+    if (probeFilter.isDefined || !backend.isCached || request.exactCountJoinType.isEmpty) {
       None
     } else {
       cb.checkpoint()
@@ -1370,8 +1373,11 @@ abstract class BaseHashJoinIterator(
       streamCb: LazySpillableColumnarBatch,
       hashBatch: HashJoinBatch): Option[JoinGatherer] = {
     withResource(GpuProjectExec.project(streamCb.getBatch, boundStreamKeys)) { streamKeys =>
-      // ensure we make the stream side spillable again
-      streamCb.allowSpilling()
+      // A fused predicate still needs the original batch. Release it after evaluating the
+      // mask to avoid registering and immediately materializing the same wide input.
+      if (probeFilter.isEmpty) {
+        streamCb.allowSpilling()
+      }
       joinGatherer(buildKeys, LazySpillableColumnarBatch.spillOnly(buildData), streamKeys, streamCb,
         hashBatch)
     }
@@ -1457,13 +1463,8 @@ class HashJoinIterator(
       rightData: LazySpillableColumnarBatch,
       hashBatch: HashJoinBatch): Option[JoinGatherer] = {
     NvtxIdWithMetrics(NvtxRegistry.HASH_JOIN_GATHER_MAP, joinTime) {
-      // hack to work around unique_join not handling empty tables
-      if (joinType.isInstanceOf[InnerLike] &&
-        (leftKeys.getRowCount == 0 || rightKeys.getRowCount == 0)) {
-        None
-      } else {
-        // Dispatch the selected plan for this batch and return the gatherer.
-        val maps = hashBatch.plan match {
+      def probe(leftKeys: Table, rightKeys: Table): GatherMapsResult =
+        hashBatch.plan match {
           case _: DistinctHashPlan =>
             val result = computeDistinctJoin(
               leftKeys, rightKeys, hashBatch.operation.get)
@@ -1478,7 +1479,15 @@ class HashJoinIterator(
             throw new IllegalStateException("unexpected mixed plan for an unconditional join")
         }
 
-        makeGatherer(maps, leftData, rightData, joinType)
+      probeFilter match {
+        case Some(filter) =>
+          filter.gather(leftKeys, leftData, rightKeys, rightData, buildSide)(probe)
+        case None if joinType.isInstanceOf[InnerLike] &&
+            (leftKeys.getRowCount == 0 || rightKeys.getRowCount == 0) =>
+          // unique_join does not handle empty tables.
+          None
+        case None =>
+          makeGatherer(probe(leftKeys, rightKeys), leftData, rightData, joinType)
       }
     }
   }
@@ -2465,7 +2474,20 @@ trait GpuHashJoin extends GpuJoinExec {
       opTime: GpuMetric,
       joinTime: GpuMetric,
       hashBackendProvider: HashBackendProvider =
-        OnDemandHashBackendProvider): Iterator[ColumnarBatch] = {
+        OnDemandHashBackendProvider): Iterator[ColumnarBatch] =
+    doJoinWithProbeFilter(builtBatch, stream, joinOptions, numOutputRows, numOutputBatches,
+      opTime, joinTime, hashBackendProvider, None)
+
+  private[execution] def doJoinWithProbeFilter(
+      builtBatch: ColumnarBatch,
+      stream: Iterator[ColumnarBatch],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      joinTime: GpuMetric,
+      hashBackendProvider: HashBackendProvider,
+      filteredStream: Option[FilteredProbe]): Iterator[ColumnarBatch] = {
 
     val filterOutNull = GpuHashJoin.buildSideNeedsNullFilter(joinType, compareNullsEqual,
       buildSide, buildKeys)
@@ -2536,7 +2558,9 @@ trait GpuHashJoin extends GpuJoinExec {
           new HashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
             lazyStream, boundStreamKeys, streamedPlan.output, joinOptions,
             joinType, buildSide, compareNullsEqual, condition, opTime, joinTime,
-            hashBackendProvider)
+            hashBackendProvider) {
+            override protected def probeFilter: Option[FilteredProbe] = filteredStream
+          }
         }
     }
 

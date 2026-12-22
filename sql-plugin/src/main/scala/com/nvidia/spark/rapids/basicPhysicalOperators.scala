@@ -1313,7 +1313,8 @@ object GpuFilter {
     }
   }
 
-  private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
+  /** The caller owns the mask. None means every input row passes the predicate. */
+  def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
     // Only a single tier binds references directly to this batch. For an AND of IS NOT NULL
     // checks, cuDF's cached null counts tell us whether any row must be dropped, avoiding a

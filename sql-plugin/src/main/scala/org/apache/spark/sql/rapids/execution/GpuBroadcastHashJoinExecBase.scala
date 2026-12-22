@@ -24,7 +24,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
-import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
@@ -161,6 +161,7 @@ abstract class GpuBroadcastHashJoinExecBase(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     STREAM_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_STREAM_TIME),
     JOIN_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_TIME),
+    "filteredProbeBatches" -> createMetric(DEBUG_LEVEL, "probe batches filtered inside join"),
     HASH_TABLE_BUILDS -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_BUILDS),
     HASH_TABLE_REBUILDS -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_REBUILDS),
     HASH_TABLE_REUSES -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_REUSES),
@@ -264,7 +265,13 @@ abstract class GpuBroadcastHashJoinExecBase(
 
     val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()
 
-    val rdd = streamedPlan.executeColumnar()
+    val filtered = if (joinType == Inner && condition.isEmpty) {
+      FilteredProbe.bind(streamedPlan, streamedKeys, gpuLongMetric("filteredProbeBatches"))
+    } else {
+      None
+    }
+    val rdd = filtered.map(_._1).getOrElse(streamedPlan).executeColumnar()
+    val probeFilter = filtered.map(_._2)
     val buildSchema = getBroadcastPlan(buildPlan).schema
     val postProjectionAndClose = buildSidePostProjection
     // The cache needs the build and post projection keys to identify a cached build side, and uses
@@ -335,8 +342,8 @@ abstract class GpuBroadcastHashJoinExecBase(
         }
       } else {
         // builtBatch will be closed in doJoin
-        doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches, opTime,
-          joinTime, hashBackendProvider)
+        doJoinWithProbeFilter(builtBatch, streamIter, joinOptions, numOutputRows,
+          numOutputBatches, opTime, joinTime, hashBackendProvider, probeFilter)
       }
     }
   }
