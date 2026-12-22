@@ -53,6 +53,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
+import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
 import org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
@@ -872,12 +873,21 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Use the ParquetFileReader to perform dictionary-level filtering
-          ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          // For IS NOT NULL, dictionaries and Bloom filters cannot improve on null counts.
+          // Use Parquet's statistics filter directly to avoid serializing the predicate and
+          // reopening every file. Keep the reader's validation for custom record filters.
+          if (filters.forall(_.isInstanceOf[org.apache.spark.sql.sources.IsNotNull]) &&
+              conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true) &&
+              conf.get(ParquetInputFormat.UNBOUND_RECORD_FILTER) == null) {
+            RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
+              footer.getBlocks, fileSchema)
+          } else {
+            ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
           }
         }
       } else {
