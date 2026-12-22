@@ -109,6 +109,20 @@ private[rapids] object GpuPartialWindow {
 
     private def wrap(table: cudf.Table): ColumnarBatch = GpuColumnVector.from(table, types)
 
+    // Hash locally on both keys. Group tables one at a time to limit the live hash map.
+    // The extra scatter and copies make this an explicit opt-in for now.
+    private def partitioned(table: cudf.Table): ColumnarBatch = {
+      val splits = withResource(table.onColumns(keyIndices: _*).hashPartition(4)) { parts =>
+        parts.getTable.contiguousSplit(parts.getPartitions.tail: _*)
+      }
+      withResource(splits) { chunks =>
+        withResource(chunks.filter(_.getRowCount > 0).safeMap(c => hash(c.getTable))) { groups =>
+          if (groups.length == 1) wrap(groups.head)
+          else withResource(cudf.Table.concatenate(groups: _*))(wrap)
+        }
+      }
+    }
+
     def aggregate(tables: Seq[cudf.Table], mode: String): Result = {
       val output = withResource(cudf.Table.concatenate(tables: _*)) { joined =>
         if (mode == "unfused") {
@@ -116,11 +130,11 @@ private[rapids] object GpuPartialWindow {
             withResource(helper.preStepBound.project(cb))(helper.performGroupByAggregation)
           }
         } else {
-          withResource(hash(joined))(wrap)
+          if (mode == "partition") partitioned(joined) else withResource(hash(joined))(wrap)
         }
       }
       Result(SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY),
-        "NUM_HASH_WINDOWS")
+        if (mode == "partition") "NUM_PARTITION_WINDOWS" else "NUM_HASH_WINDOWS")
     }
   }
 
