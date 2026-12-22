@@ -71,6 +71,59 @@ private[rapids] object GpuPartialWindow {
       }
   }
 
+  private case class Result(batch: SpillableColumnarBatch, metric: String)
+
+  // Resolve the input once per task. cuDF widens INT32 sums to INT64 and can count all
+  // rows on any input column, including a nullable key. Neither needs an input projection.
+  private class Layout(
+      keys: Seq[NamedExpression],
+      aggs: Seq[GpuAggregateExpression],
+      attrs: Seq[Attribute],
+      helper: AggHelper) {
+    private def index(a: NamedExpression): Int = attrs.indexWhere(_.exprId == a.exprId)
+    private val keyIndices = keys.map(index).toArray
+    private val indices = aggs.map(_.aggregateFunction.children.head match {
+      case a: AttributeReference => index(a)
+      case _: GpuLiteral => keyIndices.head
+    }).toArray
+    private val aggregations = aggs.zip(indices).map { case (e, ordinal) =>
+      val agg = e.aggregateFunction match {
+        case c: GpuCount =>
+          val policy = if (c.children.head.isInstanceOf[GpuLiteral]) {
+            cudf.NullPolicy.INCLUDE
+          } else {
+            cudf.NullPolicy.EXCLUDE
+          }
+          cudf.GroupByAggregation.count(policy)
+        case _: GpuBasicSum => cudf.GroupByAggregation.sum()
+        case _: GpuBasicMin => cudf.GroupByAggregation.min()
+        case _: GpuBasicMax => cudf.GroupByAggregation.max()
+      }
+      agg.onColumn(ordinal)
+    }
+    private val options = cudf.GroupByOptions.builder().withIgnoreNullKeys(false).build()
+    private val types = helper.postStepDataTypes.toArray
+
+    private def hash(table: cudf.Table): cudf.Table =
+      table.groupBy(options, keyIndices: _*).aggregate(aggregations: _*)
+
+    private def wrap(table: cudf.Table): ColumnarBatch = GpuColumnVector.from(table, types)
+
+    def aggregate(tables: Seq[cudf.Table], mode: String): Result = {
+      val output = withResource(cudf.Table.concatenate(tables: _*)) { joined =>
+        if (mode == "unfused") {
+          withResource(GpuColumnVector.from(joined, attrs.map(_.dataType).toArray)) { cb =>
+            withResource(helper.preStepBound.project(cb))(helper.performGroupByAggregation)
+          }
+        } else {
+          withResource(hash(joined))(wrap)
+        }
+      }
+      Result(SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY),
+        "NUM_HASH_WINDOWS")
+    }
+  }
+
   def apply(
       input: Iterator[ColumnarBatch],
       helper: AggHelper,
@@ -83,6 +136,7 @@ private[rapids] object GpuPartialWindow {
       headroom: () => Long): Iterator[SpillableColumnarBatch] with AutoCloseable = {
     require(supported(keys, aggs, attrs))
     helper.setSort(false)
+    val layout = new Layout(keys, aggs, attrs, helper)
     // Account for the original narrow input, projection, hash storage and output. This
     // estimate is an admission check. The spill/retry path is still needed under pressure.
     val bytesPerRow = 64L + 2L * attrs.map(_.dataType.defaultSize).sum + 24L * aggs.size
@@ -142,18 +196,12 @@ private[rapids] object GpuPartialWindow {
         val window = takeWindow()
         if (window.size < 2) return ordinary()
         val result = try {
-          withRetryNoSplit[SpillableColumnarBatch] {
+          withRetryNoSplit[Result] {
             withResource(new MetricRange(metrics.computeAggTime, metrics.opTime)) { _ =>
               withResource(window.safeMap(_.getColumnarBatch())) { batches =>
-                val output = withResource(batches.safeMap(GpuColumnVector.from)) { tables =>
-                  withResource(cudf.Table.concatenate(tables: _*)) { joined =>
-                    val types = attrs.map(_.dataType).toArray
-                    withResource(GpuColumnVector.from(joined, types)) { cb =>
-                      withResource(helper.preStepBound.project(cb))(helper.performGroupByAggregation)
-                    }
-                  }
+                withResource(batches.safeMap(GpuColumnVector.from)) { tables =>
+                  layout.aggregate(tables, mode)
                 }
-                SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
               }
             }
           }
@@ -163,9 +211,10 @@ private[rapids] object GpuPartialWindow {
         // Commit only a completed attempt. A retry must never reuse partially updated state.
         window.foreach(_ => pending.dequeue().close())
         record("NUM_WINDOW_BATCHES", window.size)
-        record("NUM_HASH_WINDOWS")
+        record(result.metric)
+        if (mode != "unfused") record("NUM_FUSED_WINDOWS")
         metrics.numAggOps += 1
-        helper.postProcess(result, metrics)
+        helper.postProcess(result.batch, metrics)
       }
 
       override def close(): Unit = if (!closed) {
