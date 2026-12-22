@@ -159,9 +159,16 @@ class CompositePartialSortSuite extends RmmSparkRetrySuiteBase {
     check(repeated, sorted = false, rows = n - 1)
   }
 
-  test("the sample is bounded even when a batch has a repetitive tail") {
+  test("a unique prefix cannot hide a repetitive tail in the first large batch") {
     val starts = Seq(0, 65536, 0)
-    check(starts ++ starts, sorted = true, rows = 98304, distinct = Seq.fill(6)(65536))
+    check(starts ++ starts, sorted = false, rows = 98304, distinct = Seq.fill(6)(65536))
+    check(starts ++ starts, sorted = false, rows = 98304,
+      distinct = Seq(98304, 98304, 98304, 65536, 65536, 65536))
+  }
+
+  test("large batches with sustained high retention still use the bounded overlap sample") {
+    val starts = Seq(0, 98304, 0)
+    check(starts ++ starts, sorted = true, rows = 98304)
   }
 
   test("closing after one batch releases the remaining probe without reading the tail") {

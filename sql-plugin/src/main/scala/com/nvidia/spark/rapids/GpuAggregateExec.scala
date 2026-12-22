@@ -837,7 +837,7 @@ private[rapids] object CompositePartialSort {
       try {
         Some(withRetryNoSplit { count })
       } catch {
-        // The bounded probe is optional. Let the hash path split individual batches.
+        // The cardinality probe is optional. Let the hash path split individual batches.
         case _: GpuSplitAndRetryOOM | _: CpuSplitAndRetryOOM => None
       }
     }
@@ -872,12 +872,25 @@ private[rapids] object CompositePartialSort {
         // Repetitions within a batch alone do not justify sorting the entire partition.
         // Require the distinct pairs across all samples to save at least a quarter of the
         // locally distinct rows. Recreate only the bounded key samples for this last check.
-        highRetention && probe(metrics) {
-          val window = pending.toList.takeRight(ProbeBatches)
+        lazy val window = pending.toList.takeRight(ProbeBatches)
+        val overlap = highRetention && probe(metrics) {
           withResource(window.safeMap(sample(_, keys))) { tables =>
             withResource(cudf.Table.concatenate(tables: _*))(_.distinctCount())
           }
         }.exists(_ <= 0.75 * localDistinct)
+
+        // A periodic key can look unique in the prefix while repeating many times within
+        // one batch. Only for promising windows, verify the first oversize batch in full.
+        // Project the two key columns directly and keep the cross-batch comparison bounded.
+        overlap && window.find(_.numRows() > MaxRows).forall { sb =>
+          probe(metrics) {
+            withResource(sb.getColumnarBatch()) { cb =>
+              withResource(keys.project(cb)) { projected =>
+                withResource(GpuColumnVector.from(projected))(_.distinctCount())
+              }
+            }
+          }.exists(_ > threshold * sb.numRows())
+        }
       }
 
       // A sort consumes the entire partition. Confirm the benefit in a second, independent
