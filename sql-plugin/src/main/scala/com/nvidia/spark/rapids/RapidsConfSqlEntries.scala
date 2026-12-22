@@ -1173,6 +1173,15 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val PARTIAL_WINDOW_MODE: ConfEntryWithDefault[String] =
+    conf("spark.cudf.sql.agg.partialWindowMode")
+      .doc("Strategy for eligible composite partial aggregates with sustained key reuse.")
+      .internal()
+      .stringConf
+      .transform(_.toLowerCase(java.util.Locale.ROOT))
+      .checkValues(Set("sort", "hash"))
+      .createWithDefault("sort")
+
   val SKIP_AGG_PASS_REDUCTION_RATIO = conf("spark.cudf.sql.agg.skipAggPassReductionRatio")
     .doc("In non-final aggregation stages, if the previous pass has a row retention ratio " +
         "greater than this value, the next aggregation pass will be skipped." +

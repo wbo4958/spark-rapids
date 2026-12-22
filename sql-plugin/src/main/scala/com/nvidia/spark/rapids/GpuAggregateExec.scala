@@ -2353,6 +2353,9 @@ case class GpuHashAggregateExec(
     "NUM_AGGS" -> createMetric(DEBUG_LEVEL, "num agg operations"),
     AdaptivePartialAggregation.BypassedRows ->
       createMetric(MODERATE_LEVEL, "rows bypassing first-pass partial grouping"),
+    "NUM_WINDOW_BATCHES" -> createMetric(MODERATE_LEVEL, "batches grouped across a window"),
+    "NUM_HASH_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows grouped by hash"),
+    "NUM_WINDOW_FALLBACKS" -> createMetric(MODERATE_LEVEL, "returns to batch aggregation"),
     "NUM_PRE_SPLITS" -> createMetric(DEBUG_LEVEL, "num pre splits"),
     "NUM_TASKS_SINGLE_PASS" -> createMetric(MODERATE_LEVEL, "number of single pass tasks"),
     "HEURISTIC_TIME" -> createNanoTimingMetric(DEBUG_LEVEL, "time in heuristic"),
@@ -2666,7 +2669,16 @@ class DynamicGpuPartialAggregateIterator(
       } else {
         (cbIter, false)
       }
-      val newIter = if (doSinglePassAgg) {
+      lazy val windowMode = new RapidsConf(conf).get(RapidsConf.PARTIAL_WINDOW_MODE)
+      val newIter = if (doSinglePassAgg && !forceSinglePassAgg && !alreadySorted &&
+          windowMode != "sort" && allowNonFullyAggregatedOutput &&
+          GpuPartialWindow.supported(groupingExprs, aggregateExprs, inputAttrs)) {
+        val splitInput = new PreProjectSplitIterator(inputIter, preProcessAggHelper.preStepBound,
+          metrics.opTime, metrics.numPreSplits)
+        val partial = GpuPartialWindow(splitInput, preProcessAggHelper, groupingExprs,
+          aggregateExprs, inputAttrs, metrics, allMetrics, windowMode, GpuPartialWindow.poolHeadroom)
+        GpuAggFinalPassIterator.makeIterFromSpillable(partial, postBoundReferences, metrics)
+      } else if (doSinglePassAgg) {
         metrics.singlePassTasks += 1
         singlePassSortedAgg(inputIter, preProcessAggHelper)
       } else {
