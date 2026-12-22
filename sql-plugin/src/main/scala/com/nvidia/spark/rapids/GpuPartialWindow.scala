@@ -21,7 +21,7 @@ import java.lang.reflect.InvocationTargetException
 import scala.collection.mutable
 
 import ai.rapids.cudf
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
@@ -200,6 +200,68 @@ private[rapids] object GpuPartialWindow {
       }
       Result(SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY),
         if (mode == "partition") "NUM_PARTITION_WINDOWS" else "NUM_HASH_WINDOWS")
+    }
+  }
+
+  // A single tail batch can repeat almost every group in the preceding window. Merge
+  // at most two spillable partials per output. Reserve space for the concat, hash state,
+  // scratch space and result. Keep both originals available until the merge succeeds.
+  def mergeAdjacent(
+      partials: Iterator[SpillableColumnarBatch],
+      mergeHelper: => AggHelper,
+      metrics: GpuHashAggregateMetrics,
+      merged: GpuMetric,
+      headroom: () => Long): Iterator[SpillableColumnarBatch] = {
+    val bufferedPartials = new CloseableBufferedIterator(partials)
+    lazy val helper = mergeHelper
+    new Iterator[SpillableColumnarBatch] {
+      override def hasNext: Boolean = bufferedPartials.hasNext
+
+      private def tryMerge(
+          left: SpillableColumnarBatch,
+          right: SpillableColumnarBatch): Option[SpillableColumnarBatch] = {
+        if (left.sizeInBytes + right.sizeInBytes > budget(headroom()) / 6 ||
+            left.numRows().toLong + right.numRows() > MaxRows) {
+          return None
+        }
+        try {
+          val merger = helper
+          val joined = withRetryNoSplit[ColumnarBatch] {
+            withResource(new MetricRange(metrics.concatTime, metrics.opTime)) { _ =>
+              withResource(Seq(left, right).safeMap(_.getColumnarBatch())) { batches =>
+                withResource(batches.safeMap(GpuColumnVector.from)) { tables =>
+                  withResource(cudf.Table.concatenate(tables: _*)) { table =>
+                    GpuColumnVector.from(table, left.dataTypes)
+                  }
+                }
+              }
+            }
+          }
+          Some(GpuAggregateIterator.computeAggregateAndClose(metrics, joined, merger))
+        } catch {
+          case _: GpuSplitAndRetryOOM | _: CpuSplitAndRetryOOM => None
+        }
+      }
+
+      override def next(): SpillableColumnarBatch = {
+        closeOnExcept(bufferedPartials.next()) { left =>
+          val result = if (bufferedPartials.hasNext && left.sizeInBytes <= budget(headroom()) / 6) {
+            tryMerge(left, bufferedPartials.head)
+          } else {
+            None
+          }
+          result match {
+            case Some(output) =>
+              closeOnExcept(output) { _ =>
+                left.close()
+                bufferedPartials.next().close()
+                merged += 1
+                output
+              }
+            case None => left
+          }
+        }
+      }
     }
   }
 

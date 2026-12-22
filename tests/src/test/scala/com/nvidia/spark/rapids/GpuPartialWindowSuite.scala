@@ -106,11 +106,14 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
     "NUM_PARTITION_WINDOWS", "NUM_HASH_WINDOWS", "NUM_FUSED_WINDOWS", "NUM_WINDOW_FALLBACKS")
     .map(k => k -> new LocalGpuMetric).toMap
 
-  private def window(input: Iterator[ColumnarBatch], mode: String, all: Map[String, GpuMetric],
-      headroom: Long = high) = {
-    val metrics = GpuHashAggregateMetrics(NoopMetric, NoopMetric, NoopMetric, NoopMetric,
+  private def newMetrics(): GpuHashAggregateMetrics =
+    GpuHashAggregateMetrics(NoopMetric, NoopMetric, NoopMetric, NoopMetric,
       NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric, new LocalGpuMetric,
       NoopMetric, NoopMetric, NoopMetric)
+
+  private def window(input: Iterator[ColumnarBatch], mode: String, all: Map[String, GpuMetric],
+      headroom: Long = high) = {
+    val metrics = newMetrics()
     val helper = new AggHelper(attrs, keys, functions, forceMerge = false, new SQLConf(),
       isSorted = false, Map.empty[String, GpuMetric])
     GpuPartialWindow(input, helper, keys, functions, attrs, metrics, all, mode, () => headroom)
@@ -219,6 +222,34 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
     assertResult(16L)(all("NUM_WINDOW_BATCHES").value)
     assertResult(1L)(all("NUM_WINDOW_FALLBACKS").value)
     assertResult(before)(Rmm.getTotalBytesAllocated)
+  }
+
+  for (kind <- Seq("normal", "budget", "split")) {
+    test(s"merge adjacent partial buffers including a tail with $kind admission") {
+      val before = Rmm.getTotalBytesAllocated
+      val merged = new LocalGpuMetric
+      val input = window(Iterator.range(0, 17).map(batch), "hash", counters)
+      withResource(input) { batches =>
+        // Construct the two complete partials before the injection to target the concat.
+        val partials = batches.toVector
+        assertResult(2)(partials.size)
+        val out = GpuPartialWindow.mergeAdjacent(partials.iterator,
+          new AggHelper(attrs, keys, functions, forceMerge = true, new SQLConf(),
+            isSorted = false, Map.empty[String, GpuMetric]), newMetrics(), merged,
+          () => if (kind == "budget") 0L else high)
+        val tid = RmmSpark.getCurrentThreadId
+        if (kind == "split") {
+          RmmSpark.forceSplitAndRetryOOM(tid, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        }
+        try {
+          verify(out, 17)
+        } finally {
+          RmmSpark.forceSplitAndRetryOOM(tid, 0)
+        }
+        assertResult(if (kind == "normal") 1L else 0L)(merged.value)
+      }
+      assertResult(before)(Rmm.getTotalBytesAllocated)
+    }
   }
 
   test("empty input and early close leave no outstanding GPU batches") {

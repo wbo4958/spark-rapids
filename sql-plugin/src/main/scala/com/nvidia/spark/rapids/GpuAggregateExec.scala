@@ -2353,6 +2353,7 @@ case class GpuHashAggregateExec(
     "NUM_AGGS" -> createMetric(DEBUG_LEVEL, "num agg operations"),
     AdaptivePartialAggregation.BypassedRows ->
       createMetric(MODERATE_LEVEL, "rows bypassing first-pass partial grouping"),
+    "NUM_WINDOW_MERGES" -> createMetric(MODERATE_LEVEL, "pairs of partials merged locally"),
     "NUM_WINDOW_BATCHES" -> createMetric(MODERATE_LEVEL, "batches grouped across a window"),
     "NUM_PARTITION_WINDOWS" -> createMetric(MODERATE_LEVEL, "locally partitioned windows"),
     "NUM_STREAM_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows using streaming groupby"),
@@ -2682,7 +2683,16 @@ class DynamicGpuPartialAggregateIterator(
         val partial = GpuPartialWindow(splitInput, preProcessAggHelper, groupingExprs,
           aggregateExprs, inputAttrs, metrics, allMetrics, windowMode,
           GpuPartialWindow.poolHeadroom)
-        GpuAggFinalPassIterator.makeIterFromSpillable(partial, postBoundReferences, metrics)
+        val outputs = if (windowMode == "auto") {
+          GpuPartialWindow.mergeAdjacent(partial,
+            new AggHelper(inputAttrs, groupingExprs, aggregateExprs, forceMerge = true,
+              conf = conf, isSorted = false, metrics = allMetrics),
+            metrics, allMetrics.getOrElse("NUM_WINDOW_MERGES", NoopMetric),
+            GpuPartialWindow.poolHeadroom)
+        } else {
+          partial
+        }
+        GpuAggFinalPassIterator.makeIterFromSpillable(outputs, postBoundReferences, metrics)
       } else if (doSinglePassAgg) {
         metrics.singlePassTasks += 1
         singlePassSortedAgg(inputIter, preProcessAggHelper)
