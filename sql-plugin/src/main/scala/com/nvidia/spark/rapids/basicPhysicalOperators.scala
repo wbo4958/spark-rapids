@@ -1192,12 +1192,22 @@ object GpuFilter {
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
+    filterAndClose(batch, boundCondition, numOutputRows, numOutputBatches, filterTime, None)
+  }
+
+  private[rapids] def filterAndClose(batch: ColumnarBatch,
+      boundCondition: GpuTieredProject,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      filterTime: GpuMetric,
+      dropColumns: Option[Array[Boolean]]): Iterator[ColumnarBatch] = {
     if (boundCondition.areAllRetryable) {
       val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches, filterTime)
+      filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches,
+        filterTime, dropColumns)
     } else {
       filterAndCloseNoRetry(batch, boundCondition, numOutputRows, numOutputBatches,
-        filterTime)
+        filterTime, dropColumns)
     }
   }
 
@@ -1205,10 +1215,11 @@ object GpuFilter {
       boundCondition: GpuTieredProject,
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
-      filterTime: GpuMetric): Iterator[ColumnarBatch] = {
+      filterTime: GpuMetric,
+      dropColumns: Option[Array[Boolean]]): Iterator[ColumnarBatch] = {
     NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, filterTime) {
       val filteredBatch = withResource(batch) { batch =>
-        GpuFilter(batch, boundCondition)
+        filterColumns(batch, boundCondition, dropColumns)
       }
       numOutputBatches += 1
       numOutputRows += filteredBatch.numRows()
@@ -1220,7 +1231,8 @@ object GpuFilter {
       boundCondition: GpuTieredProject,
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
-      opTime: GpuMetric): Iterator[ColumnarBatch] = {
+      opTime: GpuMetric,
+      dropColumns: Option[Array[Boolean]]): Iterator[ColumnarBatch] = {
     val ret = withRetry(input, splitSpillableInHalfByRows) { sb =>
       // Checkpoint before each attempt, as the project's split-retry path does: a split that
       // succeeded is committed, so a later split's retry must restore only its own attempt.
@@ -1228,7 +1240,7 @@ object GpuFilter {
       withResource(sb.getColumnarBatch()) { cb =>
         withRestoreOnRetry(boundCondition.retryables) {
           NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, opTime) {
-            GpuFilter(cb, boundCondition)
+            filterColumns(cb, boundCondition, dropColumns)
           }
         }
       }
@@ -1248,6 +1260,17 @@ object GpuFilter {
         all.getBoolean
       }
     }
+  }
+
+  private def filterColumns(batch: ColumnarBatch, condition: GpuTieredProject,
+      dropColumns: Option[Array[Boolean]]): ColumnarBatch = dropColumns match {
+    case None => GpuFilter(batch, condition)
+    case Some(drop) =>
+      // The mask is bound to the original input. Only the retained columns need to be
+      // gathered. Rebuild their reference-only view on each retry, including split retries.
+      withResource(GpuColumnVector.dropColumns(batch, drop)) { selected =>
+        doFilter(computeCheckedFilterMask(condition, batch), selected)
+      }
   }
 
   private def doFilter(checkedFilterMask: Option[cudf.ColumnVector],
@@ -1361,17 +1384,10 @@ case class GpuFilterExec(
     condition: Expression,
     child: SparkPlan)(
     override val coalesceAfter: Boolean = true)
-    extends ShimUnaryExecNode with ShimPredicateHelper with GpuExec {
+    extends ShimUnaryExecNode with ShimPredicateHelper with GpuFilterExecBase {
 
   override def otherCopyArgs: Seq[AnyRef] =
     Seq[AnyRef](coalesceAfter.asInstanceOf[java.lang.Boolean])
-
-  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
-    OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
-    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
-      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
-    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
-      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   // Split out all the IsNotNulls from condition.
   private val (notNullPreds, _) = splitConjunctivePredicates(condition).partition {
@@ -1395,6 +1411,52 @@ case class GpuFilterExec(
   override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
+}
+
+/** Drop predicate-only columns before compacting rows. Leave aliases, repeated references,
+ * reordering and batch splitting to the original project above the filter.
+ */
+case class GpuFilterColumnsExec(
+    condition: Expression,
+    retained: List[Attribute],
+    child: SparkPlan) extends GpuOrderPreservingUnaryExecNodeShim with GpuFilterExecBase {
+
+  override def output: Seq[Attribute] = retained
+  override protected def cpuOutputExpressions: Seq[NamedExpression] = retained
+  override def coalesceAfter: Boolean = true
+  override protected def columnsToDrop: Option[Array[Boolean]] =
+    Some(child.output.map(a => !outputSet.contains(a)).toArray)
+}
+
+object GpuFilterColumnsExec {
+  def prune(project: GpuProjectExec): SparkPlan = project.child match {
+    case filter: GpuFilterExec if filter.coalesceAfter && project.projectList.forall {
+        case _: AttributeReference => true
+        case a: GpuAlias => a.child.isInstanceOf[AttributeReference]
+        case _ => false
+      } =>
+      val needed = project.references
+      val retained = filter.output.filter(needed.contains)
+      if (retained.length == filter.output.length || !needed.subsetOf(filter.outputSet)) {
+        project
+      } else {
+        val pruned = GpuFilterColumnsExec(filter.condition, retained.toList, filter.child)
+        pruned.copyTagsFrom(filter)
+        project.withNewChildren(Seq(pruned))
+      }
+    case _ => project
+  }
+}
+
+trait GpuFilterExecBase extends GpuExec { self: ShimUnaryExecNode =>
+  def condition: Expression
+  protected def columnsToDrop: Option[Array[Boolean]] = None
+
+  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+    OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
+    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL,
+      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   override def doExecute(): RDD[InternalRow] =
     throw new IllegalStateException(s"Row-based execution should not occur for $this")
@@ -1409,6 +1471,7 @@ case class GpuFilterExec(
     val rdd = child.executeColumnar()
     val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
       conf, allMetrics)
+    val dropColumns = columnsToDrop
     // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
     // when a downstream coalesce/union wraps this RDD, our lambda fires once
     // per parent partition with that parent's index. GpuNondeterministic
@@ -1419,7 +1482,7 @@ case class GpuFilterExec(
       GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
       iter.flatMap { batch =>
         GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
-          numOutputBatches, opTime)
+          numOutputBatches, opTime, dropColumns)
       }
     }
   }

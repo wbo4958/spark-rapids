@@ -987,6 +987,11 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         if (rapidsConf.isFileScanPrunePartitionEnabled) {
           updatedPlan = prunePartitionForFileSourceScan(updatedPlan)
         }
+        // Partition pruning still needs to see the original predicate. Narrow filter output
+        // before a coalesce can separate the filter from its direct projection.
+        updatedPlan = updatedPlan.transformUp {
+          case p: GpuProjectExec => GpuFilterColumnsExec.prune(p)
+        }
         updatedPlan = insertColumnarFromGpu(updatedPlan)
         updatedPlan = insertCoalesce(updatedPlan)
         // only insert shuffle coalesces when using normal shuffle
