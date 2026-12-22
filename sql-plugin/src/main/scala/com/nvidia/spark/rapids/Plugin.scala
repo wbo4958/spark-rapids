@@ -252,7 +252,17 @@ object RapidsPluginUtils extends Logging {
   def fixupConfigsOnDriver(conf: SparkConf): Unit = {
     RapidsShuffleManagerAutoConfigurator.configure(conf)
 
-    val plugins = Array(SQL_PLUGIN_NAME, UDF_PLUGIN_NAME, DFUDF_PLUGIN_NAME)
+    val basePlugins = Array(SQL_PLUGIN_NAME, UDF_PLUGIN_NAME, DFUDF_PLUGIN_NAME)
+    // Only the Spark 4.0.2 build contains these Catalyst rules. Keep user overrides.
+    val plugins = if (org.apache.spark.SPARK_VERSION.takeWhile(_ != '-') == "4.0.2" &&
+        getClass.getClassLoader.getResource("passlab/Extensions.class") != null) {
+      conf.setIfMissing("spark.passlab.enabled", "true")
+      conf.setIfMissing("spark.passlab.filters.enabled", "true")
+      conf.setIfMissing("spark.cudf.sql.agg.partialWindowMode", "auto")
+      basePlugins ++ Array("passlab.Extensions", "passlab.filters.Extensions")
+    } else {
+      basePlugins
+    }
     // First add in the SQL executor plugin because that is what we need at a minimum
     if (conf.contains(SQL_PLUGIN_CONF_KEY)) {
       for (pluginName <- plugins){
