@@ -1179,7 +1179,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .internal()
       .stringConf
       .transform(_.toLowerCase(java.util.Locale.ROOT))
-      .checkValues(Set("sort", "hash", "unfused", "partition", "stream"))
+      .checkValues(Set("sort", "hash", "unfused", "partition", "stream", "dense", "auto"))
       .createWithDefault("sort")
 
   val SKIP_AGG_PASS_REDUCTION_RATIO = conf("spark.cudf.sql.agg.skipAggPassReductionRatio")

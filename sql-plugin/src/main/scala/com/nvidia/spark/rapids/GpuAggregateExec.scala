@@ -2356,6 +2356,7 @@ case class GpuHashAggregateExec(
     "NUM_WINDOW_BATCHES" -> createMetric(MODERATE_LEVEL, "batches grouped across a window"),
     "NUM_PARTITION_WINDOWS" -> createMetric(MODERATE_LEVEL, "locally partitioned windows"),
     "NUM_STREAM_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows using streaming groupby"),
+    "NUM_DENSE_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows using direct addressing"),
     "NUM_FUSED_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows grouped without projection"),
     "NUM_HASH_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows grouped by hash"),
     "NUM_WINDOW_FALLBACKS" -> createMetric(MODERATE_LEVEL, "returns to batch aggregation"),
@@ -2679,7 +2680,8 @@ class DynamicGpuPartialAggregateIterator(
         val splitInput = new PreProjectSplitIterator(inputIter, preProcessAggHelper.preStepBound,
           metrics.opTime, metrics.numPreSplits)
         val partial = GpuPartialWindow(splitInput, preProcessAggHelper, groupingExprs,
-          aggregateExprs, inputAttrs, metrics, allMetrics, windowMode, GpuPartialWindow.poolHeadroom)
+          aggregateExprs, inputAttrs, metrics, allMetrics, windowMode,
+          GpuPartialWindow.poolHeadroom)
         GpuAggFinalPassIterator.makeIterFromSpillable(partial, postBoundReferences, metrics)
       } else if (doSinglePassAgg) {
         metrics.singlePassTasks += 1
