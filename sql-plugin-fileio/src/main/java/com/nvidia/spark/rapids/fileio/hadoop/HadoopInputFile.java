@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.Path;
 
 import java.io.IOException;
@@ -36,6 +37,10 @@ import java.util.OptionalLong;
  */
 public class HadoopInputFile implements RapidsInputFile {
     private static final String PARQUET_READ_ALLOCATION_SIZE = "parquet.read.allocation.size";
+
+    // Local reads repeatedly fill this heap array and copy it into cuDF host memory.
+    // A smaller staging area avoids multi-MiB allocations and keeps the copy cache-friendly.
+    private static final int LOCAL_COPY_BUFFER_SIZE = 128 * 1024;
 
     private final Path filePath;
     private final FileSystem fs;
@@ -59,8 +64,7 @@ public class HadoopInputFile implements RapidsInputFile {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(conf, "Hadoop conf can't be null");
         FileSystem fs = filePath.getFileSystem(conf);
-        int copyBufferSize = conf.getInt(PARQUET_READ_ALLOCATION_SIZE,
-                RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE);
+        int copyBufferSize = getCopyBufferSize(fs, conf);
         return new HadoopInputFile(filePath, fs, copyBufferSize, length);
     }
 
@@ -104,6 +108,12 @@ public class HadoopInputFile implements RapidsInputFile {
         }
         byte[] copyBuffer = new byte[getCopyBufferAllocationSize(copyRanges, copyBufferSize)];
         RapidsInputFile.readVectoredUsingCopyBuffer(this, output, copyRanges, copyBuffer);
+    }
+
+    static int getCopyBufferSize(FileSystem fs, Configuration conf) {
+        int defaultSize = fs instanceof LocalFileSystem ? LOCAL_COPY_BUFFER_SIZE :
+                RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE;
+        return conf.getInt(PARQUET_READ_ALLOCATION_SIZE, defaultSize);
     }
 
     static int getCopyBufferAllocationSize(
