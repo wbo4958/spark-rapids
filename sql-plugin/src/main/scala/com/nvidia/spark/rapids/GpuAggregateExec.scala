@@ -2355,6 +2355,7 @@ case class GpuHashAggregateExec(
       createMetric(MODERATE_LEVEL, "rows bypassing first-pass partial grouping"),
     "NUM_WINDOW_BATCHES" -> createMetric(MODERATE_LEVEL, "batches grouped across a window"),
     "NUM_PARTITION_WINDOWS" -> createMetric(MODERATE_LEVEL, "locally partitioned windows"),
+    "NUM_STREAM_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows using streaming groupby"),
     "NUM_FUSED_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows grouped without projection"),
     "NUM_HASH_WINDOWS" -> createMetric(MODERATE_LEVEL, "windows grouped by hash"),
     "NUM_WINDOW_FALLBACKS" -> createMetric(MODERATE_LEVEL, "returns to batch aggregation"),
