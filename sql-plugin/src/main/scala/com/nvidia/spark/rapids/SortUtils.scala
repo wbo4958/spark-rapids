@@ -373,25 +373,39 @@ class GpuSorter(
   final def fullySortBatch(
       inputBatch: ColumnarBatch,
       sortTime: GpuMetric): ColumnarBatch = {
+    sortAndTake(inputBatch, inputBatch.numRows(), sortTime)
+  }
+
+  /** Sort by the full ordering, gathering only the requested prefix of the original columns. */
+  private[rapids] final def sortAndTake(
+      inputBatch: ColumnarBatch,
+      limit: Int,
+      sortTime: GpuMetric): ColumnarBatch = {
     if (inputBatch.numCols() == 0) {
       // Special case
-      return new ColumnarBatch(Array.empty, inputBatch.numRows())
+      return new ColumnarBatch(Array.empty, math.min(limit, inputBatch.numRows()))
     }
 
-    val sortedTbl = withResource(appendProjectedColumns(inputBatch)) { toSort =>
-      // We are going to skip gathering the computed columns
-      // In cases where we don't need the computed columns again this can save some time
-      withResource(computeSortOrder(toSort, sortTime)) { gatherMap =>
-        withResource(GpuColumnVector.from(inputBatch)) { inputTable =>
-          NvtxIdWithMetrics(NvtxRegistry.GATHER_SORT, sortTime) {
+    // Once the permutation is ready, release computed sort keys before gathering the payload.
+    val order = withResource(appendProjectedColumns(inputBatch)) { toSort =>
+      computeSortOrder(toSort, sortTime)
+    }
+    val sorted = withResource(order) { gatherMap =>
+      withResource(GpuColumnVector.from(inputBatch)) { inputTable =>
+        NvtxIdWithMetrics(NvtxRegistry.GATHER_SORT, sortTime) {
+          if (limit < gatherMap.getRowCount) {
+            // Both views borrow the permutation. Only the first one drives the gather.
+            withResource(gatherMap.splitAsViews(limit)) { views =>
+              inputTable.gather(views.head)
+            }
+          } else {
             inputTable.gather(gatherMap)
           }
         }
       }
     }
-    withResource(sortedTbl) { sortedTbl =>
-      // We don't need to remove any projected columns, because they were never gathered
-      GpuColumnVector.from(sortedTbl, originalTypes)
+    withResource(sorted) { table =>
+      GpuColumnVector.from(table, originalTypes)
     }
   }
 

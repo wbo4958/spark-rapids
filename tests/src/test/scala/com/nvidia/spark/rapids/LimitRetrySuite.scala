@@ -16,13 +16,14 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.ColumnVector
+import ai.rapids.cudf.{ColumnVector, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
 
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, ExprId,
-  SortOrder}
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference,
+  Descending, ExprId, SortOrder}
+import org.apache.spark.sql.rapids.GpuLength
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class LimitRetrySuite extends RmmSparkRetrySuiteBase {
@@ -46,6 +47,84 @@ class LimitRetrySuite extends RmmSparkRetrySuiteBase {
     buildBatch(1 until NUM_ROWS by 2)
   }
 
+  test("GPU topn gathers the ordered prefix for computed and nullable keys") {
+    val key = AttributeReference("key", StringType)()
+    val tie = AttributeReference("tie", IntegerType)()
+    val payload = AttributeReference("payload", StringType)()
+    val sorter = new GpuSorter(
+      Seq(SortOrder(GpuLength(key), Ascending), SortOrder(tie, Descending)),
+      Seq(key, tie, payload), Map.empty[String, GpuMetric])
+    val types = Array[DataType](StringType, IntegerType, StringType)
+    // The first two winners are outside the input prefix. Length ties use descending tie.
+    val expected = Seq("null key", "short high", null, "medium", "long")
+    withResource(new Table.TestBuilder()
+        .column("zz", "a", "abc", null, "y")
+        .column(Int.box(4), 1, 2, 5, 3)
+        .column("medium", null, "long", "null key", "short high")
+        .build()) { table =>
+      Seq(0, 1, 2, 3, 5, 8).foreach { limit =>
+        val input = GpuColumnVector.from(table, types)
+        withResource(GpuTopN.sortAndTakeNClose(limit, sorter, input, NoopMetric)) { output =>
+          assertResult(types.length)(output.numCols())
+          assertResult(math.min(limit, expected.size))(output.numRows())
+          withResource(GpuColumnVector.extractBases(output)(2).copyToHost()) { values =>
+            val actual = (0 until output.numRows()).map { i =>
+              if (values.isNull(i)) null else values.getJavaString(i)
+            }
+            assertResult(expected.take(limit))(actual)
+          }
+        }
+      }
+    }
+  }
+
+  test("GPU topn handles an empty permutation without a device buffer") {
+    withResource(GpuTopN.sortAndTakeNClose(1, gpuSorter, buildBatch(Seq.empty), NoopMetric)) {
+      output =>
+        assertResult(0)(output.numRows())
+        assertResult(1)(output.numCols())
+    }
+  }
+
+  test("GPU topn offsets the merged prefix once and keeps nested payloads aligned") {
+    val payload = AttributeReference("payload", ArrayType(IntegerType))()
+    val sorter = new GpuSorter(Seq(SortOrder(ref, Ascending)), Seq(attrs, payload),
+      Map.empty[String, GpuMetric])
+    val values = Seq(Array[Integer](0), null, Array[Integer](2, null),
+      Array.empty[Integer], Array[Integer](4), Array[Integer](5, 6))
+    def batch(keys: Seq[Int]): ColumnarBatch = {
+      withResource(new Table.TestBuilder()
+          .column(keys.map(Int.box): _*)
+          .column(keys.map(values): _*)
+          .build()) { table =>
+        GpuColumnVector.from(table, Array[DataType](IntegerType, payload.dataType))
+      }
+    }
+
+    // The last batch changes the winning prefix. Also exercise an offset past the last row.
+    Seq((3, 1), (6, 2), (9, 5), (9, 6), (9, 7)).foreach { case (limit, offset) =>
+      val input = Iterator(Seq(5, 3, 1, 4), Seq(2, 0)).map(batch)
+      val topN = GpuTopN(limit, sorter, input, NoopMetric, NoopMetric, NoopMetric,
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, offset)
+      val expected = values.indices.slice(offset, limit)
+      withResource(topN.next()) { scb =>
+        withResource(scb.getColumnarBatch()) { cb =>
+          assertResult(expected.size)(cb.numRows())
+          withResource(GpuColumnVector.extractBases(cb)(0).copyToHost()) { keys =>
+            assertResult(expected)((0 until cb.numRows()).map(i => keys.getInt(i)))
+          }
+          withResource(GpuColumnVector.extractBases(cb)(1).copyToHost()) { lists =>
+            expected.zipWithIndex.foreach { case (key, i) =>
+              assertResult(Option(values(key)).map(_.toSeq))(Option(lists.getList(i))
+                .map(_.toArray.toSeq))
+            }
+          }
+        }
+      }
+      assert(!topN.hasNext)
+    }
+  }
+
   test("GPU topn with split and retry OOM") {
     val limit = 20
     Seq(0, 5).foreach { offset =>
@@ -55,6 +134,7 @@ class LimitRetrySuite extends RmmSparkRetrySuiteBase {
       val numRows = limit - offset
       var curValue = offset
       var pos = 0
+      RmmSpark.getAndResetNumSplitRetryThrow(1)
       RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
         RmmSpark.OomInjectionType.GPU.ordinal, 0)
       assert(topNIter.hasNext)
@@ -70,6 +150,7 @@ class LimitRetrySuite extends RmmSparkRetrySuiteBase {
         }
       }
       assertResult(numRows)(pos)
+      assert(RmmSpark.getAndResetNumSplitRetryThrow(1) > 0)
       // only one batch
       assert(!topNIter.hasNext)
     }
