@@ -1238,7 +1238,7 @@
         <cuda.version>cuda12</cuda.version>
         <jni.classifier>${cuda.version}</jni.classifier>
         <cudf-spark-jni.version>27.02.0-SNAPSHOT</cudf-spark-jni.version>
-        <cudf-spark-jni.artifactId>cudf-spark-jni</cudf-spark-jni.artifactId>
+        <cudf-spark-jni.artifactId>cudf-spark-jni-bw-optim-fbb94be930</cudf-spark-jni.artifactId>
         <!-- Keep in sync with cudf-spark-jni; only used to verify and extract zstd native chunks. -->
         <zstd-jni.version>1.5.6-6</zstd-jni.version>
         <cudf-spark-private.version>27.02.0-SNAPSHOT</cudf-spark-private.version>
