@@ -2673,9 +2673,9 @@ class DynamicGpuPartialAggregateIterator(
       } else {
         (cbIter, false)
       }
-      lazy val windowMode = new RapidsConf(conf).get(RapidsConf.PARTIAL_WINDOW_MODE)
+      lazy val windowMode = RapidsConf.PARTIAL_WINDOW_MODE.get(conf)
       val newIter = if (doSinglePassAgg && !forceSinglePassAgg && !alreadySorted &&
-          windowMode != "sort" && allowNonFullyAggregatedOutput &&
+          groupingExprs.length == 2 && allowNonFullyAggregatedOutput && windowMode != "sort" &&
           GpuPartialWindow.supported(groupingExprs, aggregateExprs, inputAttrs)) {
         val splitInput = new PreProjectSplitIterator(inputIter, preProcessAggHelper.preStepBound,
           metrics.opTime, metrics.numPreSplits)
