@@ -100,6 +100,7 @@ private[rapids] object GpuPartialWindow {
   }
 
   private val stream = new NativeWindow("StreamingGroupBy")
+  private val dense = new NativeWindow("DenseGroupBy")
 
   // Resolve the input once per task. cuDF widens INT32 sums to INT64 and can count all
   // rows on any input column, including a nullable key. Neither needs an input projection.
@@ -171,6 +172,7 @@ private[rapids] object GpuPartialWindow {
     def aggregate(tables: Seq[cudf.Table], mode: String): Result = {
       val native = mode match {
         case "stream" => nativeAggregate(tables, stream, "NUM_STREAM_WINDOWS")
+        case "dense" | "auto" => nativeAggregate(tables, dense, "NUM_DENSE_WINDOWS")
         case _ => None
       }
       native.getOrElse(localAggregate(tables, mode))
