@@ -760,12 +760,12 @@ object GpuAggregateIterator extends Logging {
 private[rapids] object AdaptivePartialAggregation {
   val BypassedRows = "NUM_BYPASSED_AGG_ROWS"
 
-  private def integral(dataType: DataType): Boolean = dataType match {
+  def integral(dataType: DataType): Boolean = dataType match {
     case ByteType | ShortType | IntegerType | LongType => true
     case _ => false
   }
 
-  private def supported(expr: GpuAggregateExpression): Boolean = {
+  def supported(expr: GpuAggregateExpression): Boolean = {
     expr.mode == Partial && !expr.isDistinct && expr.filter.isEmpty &&
       (expr.aggregateFunction match {
         case count: GpuCount => count.children.length == 1
@@ -796,6 +796,107 @@ private[rapids] object AdaptivePartialAggregation {
         math.max(0.95, skipRatio), bypassedRows))
     } else {
       None
+    }
+  }
+}
+
+/** Probe cross-batch reuse before paying for a partition-wide sort of a compact key pair. */
+private[rapids] object CompositePartialSort {
+  import com.nvidia.spark.rapids.jni.{CpuSplitAndRetryOOM, GpuSplitAndRetryOOM}
+
+  private val ProbeBatches = 3
+  private val MinRows = 16384
+  private val MaxRows = 65536
+
+  def eligible(
+      keys: Seq[NamedExpression],
+      aggregates: Seq[GpuAggregateExpression]): Boolean = {
+    keys.length == 2 && keys.forall {
+      case a: AttributeReference =>
+        AdaptivePartialAggregation.integral(a.dataType) || a.dataType == DateType
+      case _ => false
+    } && keys.head.exprId != keys.last.exprId && keys.map(_.dataType.defaultSize).sum <= 8 &&
+      aggregates.nonEmpty && aggregates.forall(AdaptivePartialAggregation.supported)
+  }
+
+  private def sample(sb: SpillableColumnarBatch, keys: GpuTieredProject): cudf.Table = {
+    withResource(sb.getColumnarBatch()) { cb =>
+      withResource(keys.project(cb)) { projected =>
+        val rows = math.min(MaxRows, projected.numRows())
+        withResource((0 until projected.numCols()).safeMap { i =>
+          projected.column(i).asInstanceOf[GpuColumnVector].getBase.subVector(0, rows)
+        }) { columns =>
+          new cudf.Table(columns: _*)
+        }
+      }
+    }
+  }
+
+  private def probe(metrics: GpuHashAggregateMetrics)(count: => Int): Option[Int] = {
+    NvtxIdWithMetrics(NvtxRegistry.DYNAMIC_SORT_HEURISTIC, metrics.opTime, metrics.heuristicTime) {
+      try {
+        Some(withRetryNoSplit { count })
+      } catch {
+        // The bounded probe is optional. Let the hash path split individual batches.
+        case _: GpuSplitAndRetryOOM | _: CpuSplitAndRetryOOM => None
+      }
+    }
+  }
+
+  def choose(
+      input: Iterator[ColumnarBatch],
+      keys: GpuTieredProject,
+      skipRatio: Double,
+      metrics: GpuHashAggregateMetrics): (GpuColumnarBatchIterator, Boolean) = {
+    closeOnExcept(mutable.Queue.empty[SpillableColumnarBatch]) { pending =>
+      // Fetch upstream outside the retry block. Do not hold any unspillable samples across
+      // calls to the child, or read ahead further when a batch already reduces well.
+      val threshold = math.max(0.85, skipRatio)
+      def windowHasReuse(): Boolean = {
+        var localDistinct = 0
+        val highRetention = (0 until ProbeBatches).forall { _ =>
+          if (input.hasNext) {
+            val sb = SpillableColumnarBatch(input.next(), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+            pending.enqueue(sb)
+            sb.numRows() >= MinRows && probe(metrics) {
+              withResource(sample(sb, keys))(_.distinctCount())
+            }.exists { count =>
+              localDistinct += count
+              count > threshold * math.min(sb.numRows(), MaxRows)
+            }
+          } else {
+            false
+          }
+        }
+
+        // Repetitions within a batch alone do not justify sorting the entire partition.
+        // Require the distinct pairs across all samples to save at least a quarter of the
+        // locally distinct rows. Recreate only the bounded key samples for this last check.
+        highRetention && probe(metrics) {
+          val window = pending.toList.takeRight(ProbeBatches)
+          withResource(window.safeMap(sample(_, keys))) { tables =>
+            withResource(cudf.Table.concatenate(tables: _*))(_.distinctCount())
+          }
+        }.exists(_ <= 0.75 * localDistinct)
+      }
+
+      // A sort consumes the entire partition. Confirm the benefit in a second, independent
+      // window before committing to it. A short partition retains its existing hash path.
+      val sort = windowHasReuse() && windowHasReuse()
+      val replay = new GpuColumnarBatchIterator(true) {
+        override def hasNext: Boolean = pending.nonEmpty || input.hasNext
+
+        override def next(): ColumnarBatch = {
+          if (pending.nonEmpty) {
+            withRetryNoSplit(pending.dequeue())(_.getColumnarBatch())
+          } else {
+            input.next()
+          }
+        }
+
+        override def doClose(): Unit = pending.safeClose()
+      }
+      (replay, sort)
     }
   }
 }
@@ -1592,7 +1693,8 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
 
     val allowSinglePassAgg = (conf.forceSinglePassPartialSortAgg ||
       (conf.allowSinglePassPartialSortAgg &&
-        hasSingleBasicGroupingKey &&
+        (hasSingleBasicGroupingKey || (conf.skipAggPassReductionRatio < 1 &&
+          CompositePartialSort.eligible(gpuGroupingExpressions, gpuAggregateExpressions))) &&
         estimatedPreProcessGrowth > 1.1)) &&
       canUsePartialSortAgg &&
       groupingCanBeSorted
@@ -2543,6 +2645,8 @@ class DynamicGpuPartialAggregateIterator(
       val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg) {
         if (forceSinglePassAgg || alreadySorted) {
           (cbIter, true)
+        } else if (groupingExprs.length == 2) {
+          CompositePartialSort.choose(cbIter, boundGroupExprs, skipAggPassReductionRatio, metrics)
         } else {
           firstBatchHeuristic(cbIter, preProcessAggHelper)
         }
