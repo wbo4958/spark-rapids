@@ -755,18 +755,16 @@ protected case class GpuParquetFileFilterHandler(
     }
   }
 
-  @scala.annotation.nowarn(
-    "msg=method readFooter in class ParquetFileReader is deprecated"
-  )
+  @transient private lazy val inMemoryFooterReader = new GpuParquetUtilsShims.FooterReader
+
   private def readAndSimpleFilterFooter(
       inputFile: RapidsInputFile,
       file: PartitionedFile,
       filePath: Path): ParquetMetadata = {
-    //noinspection ScalaDeprecation
     NvtxRegistry.PARQUET_READ_FOOTER {
       withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
           ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { hmb =>
-        ParquetFileReader.readFooter(new HMBInputFile(hmb),
+        inMemoryFooterReader.read(new HMBInputFile(hmb),
           ParquetMetadataConverter.range(file.start, file.start + file.length))
       }
     }
@@ -825,7 +823,7 @@ protected case class GpuParquetFileFilterHandler(
                 val inputFile = new HMBInputFile(serialized)
 
                 // We already filtered the ranges so no need to do more here...
-                ParquetFileReader.readFooter(inputFile, ParquetMetadataConverter.NO_FILTER)
+                inMemoryFooterReader.read(inputFile, ParquetMetadataConverter.NO_FILTER)
               }
             }
             // Fix up row index offsets. ParquetFileReader.readFooter computes row
