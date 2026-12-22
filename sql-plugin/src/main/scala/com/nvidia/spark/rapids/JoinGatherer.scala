@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -346,6 +346,14 @@ trait LazySpillableGatherMap extends LazySpillable {
    * @param numRows the number of rows in the map.
    */
   def toColumnView(startRow: Long, numRows: Int): ColumnView
+
+  /**
+   * Use a map slice only for the lifetime of f. A computed map may reuse a sizing
+   * slice when gathering a prefix of it in the same output attempt.
+   */
+  def withColumnView[T](startRow: Long, numRows: Int, forSizing: Boolean)
+      (f: ColumnView => T): T =
+    withResource(toColumnView(startRow, numRows))(f)
 }
 
 object LazySpillableGatherMap {
@@ -585,7 +593,7 @@ class JoinGathererImpl(
   override def gatherNext(n: Int): ColumnarBatch = {
     val start = gatheredUpTo
     assert((start + n) <= totalRows)
-    val ret = withResource(gatherMap.toColumnView(start, n)) { gatherView =>
+    val ret = gatherMap.withColumnView(start, n, forSizing = false) { gatherView =>
       val batch = data.getBatch
       val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
         table.gather(gatherView, boundsCheckPolicy)
@@ -617,7 +625,7 @@ class JoinGathererImpl(
     }
     // Gather the bit counts so we know what the output table will look like
     val gatheredBitCount = withResource(inputBitCounts) { inputBitCounts =>
-      withResource(gatherMap.toColumnView(gatheredUpTo, n)) { gatherView =>
+      gatherMap.withColumnView(gatheredUpTo, n, forSizing = true) { gatherView =>
         // Gather only works on a table so wrap the single column
         val gatheredTab = withResource(new Table(inputBitCounts)) { table =>
           table.gather(gatherView)

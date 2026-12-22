@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import ai.rapids.cudf.{ColumnVector, ColumnView, GatherMap, OutOfBoundsPolicy, Scalar, Table}
+import ai.rapids.cudf.{ColumnVector, ColumnView, DType, GatherMap, OutOfBoundsPolicy, Scalar, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.lore.GpuLore.{LORE_DUMP_PATH_TAG, LORE_DUMP_RDD_TAG}
@@ -156,6 +156,10 @@ private[execution] final class FilteredProbe(
 }
 
 private[execution] object FilteredProbeMap {
+  // One INT32 row ID per probe result. Bound the non-spillable slice retained during
+  // the prefix sum even when an unusually large output batch was requested.
+  private val MaxRetainedRows = (64 * 1024 * 1024) / Integer.BYTES
+
   def apply(map: GatherMap, ids: ColumnVector): LazySpillableGatherMap = {
     val selected = withResource(new Table(ids)) { t =>
       withResource(GpuColumnVector.from(t, Array[DataType](IntegerType))) { batch =>
@@ -172,7 +176,9 @@ private[execution] object FilteredProbeMap {
 private[execution] final class FilteredProbeMap(
     map: GatherMap,
     ids: LazySpillableColumnarBatch) extends LazySpillableGatherMapImpl(map, "probe_map") {
-  override def toColumnView(startRow: Long, numRows: Int): ColumnView = {
+  private var sized: Option[(Long, ColumnVector)] = None
+
+  override def toColumnView(startRow: Long, numRows: Int): ColumnVector = {
     withResource(super.toColumnView(startRow, numRows)) { matches =>
       withResource(GpuColumnVector.from(ids.getBatch)) { t =>
         withResource(t.gather(matches, OutOfBoundsPolicy.DONT_CHECK)) { composed =>
@@ -182,11 +188,47 @@ private[execution] final class FilteredProbeMap(
     }
   }
 
+  private def releaseSized(): Unit = {
+    val previous = sized
+    sized = None
+    previous.foreach(_._2.close())
+  }
+
+  override def withColumnView[T](startRow: Long, numRows: Int, forSizing: Boolean)
+      (f: ColumnView => T): T = sized match {
+    case Some((start, rows)) if !forSizing && start == startRow && numRows <= rows.getRowCount =>
+      // The prefix is borrowed. Keep its owner alive until the payload gather completes,
+      // including when the consumer throws. Do not hold the unused suffix across batches.
+      sized = None
+      withResource(rows) { owner =>
+        if (numRows == owner.getRowCount) {
+          f(owner)
+        } else {
+          // These are non-null sequence IDs from an inner join. Borrow exactly one INT32
+          // prefix, just as LazySpillableGatherMapImpl does for a plain gather map.
+          withResource(ColumnView.fromDeviceBuffer(owner.getData, 0L, DType.INT32, numRows))(f)
+        }
+      }
+    case _ =>
+      releaseSized()
+      withResource(toColumnView(startRow, numRows)) { rows =>
+        val result = f(rows)
+        if (forSizing && numRows > 0 && numRows <= FilteredProbeMap.MaxRetainedRows) {
+          sized = Some((startRow, rows.incRefCount()))
+        }
+        result
+      }
+  }
+
   // The parent invokes allowSpilling on both checkpoint and restore.
   override def allowSpilling(): Unit = {
+    releaseSized()
     ids.allowSpilling()
     super.allowSpilling()
   }
 
-  override def close(): Unit = withResource(ids)(_ => super.close())
+  override def close(): Unit = {
+    releaseSized()
+    withResource(ids)(_ => super.close())
+  }
 }
