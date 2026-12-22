@@ -241,6 +241,14 @@ abstract class SplittableJoinIterator[P <: SplittableJoinIterator.PreparedJoinBa
     isInitialJoin || pendingSplits.nonEmpty || stream.hasNext
   }
 
+  // The two gather maps contain one INT32 index each per match.
+  protected final def targetMapRows: Long = Math.max(1L, targetSize / (2 * Integer.BYTES))
+
+  protected def gatherMapSplitCount(prepared: P): Int = {
+    val rows = prepared.numJoinRows
+    if (rows > targetMapRows) Math.ceil(rows.toDouble / targetMapRows).toInt else 1
+  }
+
   override def setupNextGatherer(): Option[JoinGatherer] = {
     val wasInitialJoin = isInitialJoin
     isInitialJoin = false
@@ -253,17 +261,10 @@ abstract class SplittableJoinIterator[P <: SplittableJoinIterator.PreparedJoinBa
       opTime.ns {
         withResource(scb) { scb =>
           withResource(prepareJoinBatch(scb)) { prepared =>
-            val numJoinRows = prepared.numJoinRows
-
-            // We want the gather maps size to be around the target size. There are two gather maps
-            // that are made up of ints, so compute how many rows on the stream side will produce
-            // the desired gather maps size.
-            val maxJoinRows = Math.max(1, targetSize / (2 * Integer.BYTES))
-            if (numJoinRows > maxJoinRows && scb.numRows > 1) {
+            val numSplits = Math.min(scb.numRows, gatherMapSplitCount(prepared))
+            if (numSplits > 1) {
               // Need to split the batch to reduce the gather maps size. This takes a simplistic
               // approach of assuming the data is uniformly distributed in the stream table.
-              val numSplits = Math.min(scb.numRows,
-                Math.ceil(numJoinRows.toDouble / maxJoinRows).toInt)
               splitAndSave(scb.getBatch, numSplits)
 
               // Return no gatherer so the outer loop will try again
