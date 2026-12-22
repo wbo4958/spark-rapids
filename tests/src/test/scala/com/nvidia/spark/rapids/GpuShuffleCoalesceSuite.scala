@@ -176,7 +176,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       deserializedBatches: Array[ColumnarBatch],
       originalBatch: ColumnarBatch,
       dataTypes: Array[org.apache.spark.sql.types.DataType],
-      minBatchesExpected: Int = 1): Unit = {
+      minBatchesExpected: Int): Unit = {
     val totalDeserializedRows = deserializedBatches.map(_.numRows).sum
     assertResult(originalBatch.numRows)(totalDeserializedRows)
     assert(deserializedBatches.length >= minBatchesExpected,
