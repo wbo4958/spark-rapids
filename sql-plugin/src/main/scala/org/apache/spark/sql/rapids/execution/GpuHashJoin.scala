@@ -15,7 +15,7 @@
  */
 package org.apache.spark.sql.rapids.execution
 
-import ai.rapids.cudf.{ColumnView, DistinctHashJoin => CudfDistinctHashJoin, DType, GatherMap, HashJoin => CudfHashJoin, NullEquality, OutOfBoundsPolicy, Scalar, Table}
+import ai.rapids.cudf.{ColumnView, DistinctHashJoin => CudfDistinctHashJoin, DType, GatherMap, HashJoin => CudfHashJoin, NullEquality, OutOfBoundsPolicy, Rmm, Scalar, Table}
 import ai.rapids.cudf.ast.CompiledExpression
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -1529,6 +1529,27 @@ class HashJoinIterator(
   }
 }
 
+private[execution] object ConditionalHashJoinIterator {
+  // contiguousSplit allocates all child batches at once. Limit additional fan-out for an
+  // extremely hot key. Each child can be split again based on its own candidate count.
+  private val MaxCandidateSplits = 64
+
+  def candidateSplits(pairs: Long, targetRows: Long, headroom: => Long): Int = {
+    // The native predicate filter indexes candidates with a signed 32-bit index.
+    val limit = math.min(targetRows, Int.MaxValue.toLong)
+    if (pairs <= limit) {
+      1
+    } else {
+      // Each candidate occupies two INT32 entries. Allow the temporary equality maps
+      // up to 1/16 of spare pool memory before adding splits. This leaves room for the
+      // predicate, filtered maps and concurrent tasks. Keep the native index limit.
+      val spareRows = headroom / (16L * 2 * Integer.BYTES)
+      val allowed = math.min(Int.MaxValue.toLong, math.max(limit, spareRows))
+      math.min(MaxCandidateSplits.toLong, 1L + (pairs - 1) / allowed).toInt
+    }
+  }
+}
+
 /**
  * An iterator that does a hash join against a stream of batches with an inequality condition.
  * The LazyCompiledCondition will be closed when this iterator is closed.
@@ -1578,6 +1599,27 @@ class ConditionalHashJoinIterator(
       case JoinStrategy.INNER_HASH_WITH_POST =>
         InnerHashPlan(joinType, useExactForSizing = false)
       case _ => MixedJoinPlan
+    }
+  }
+
+  protected def candidatePoolHeadroom: Long = {
+    val pool = Rmm.getPoolSize
+    if (pool > 0) math.max(0L, pool - Rmm.getTotalBytesAllocated) else 0L
+  }
+
+  override protected def gatherMapSplitCount(prepared: HashJoinBatch): Int = {
+    val estimated = super.gatherMapSplitCount(prepared)
+    prepared.plan match {
+      case InnerHashPlan(Inner, false)
+          if joinType == Inner && joinOptions.strategy == JoinStrategy.AUTO =>
+        // Both equality maps must fit before filterInner can discard candidates. A cached
+        // backend may already know their size. Keep the original estimate for output sizing
+        // and never remove a split it would have required.
+        val pairs = prepared.operation.flatMap(_.exactOutputRows).getOrElse(0L)
+        val requested = ConditionalHashJoinIterator.candidateSplits(
+          pairs, targetMapRows, candidatePoolHeadroom)
+        math.max(estimated, requested)
+      case _ => estimated
     }
   }
 
