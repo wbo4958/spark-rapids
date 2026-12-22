@@ -26,10 +26,12 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.shims.{DenseRankFunction, GpuWindowGroupLimitingIterator, RankFunction, RankFunctionType, RowNumberFunction}
+import com.nvidia.spark.rapids.shims.{DenseRankFunction, GpuWindowGroupLimitExec, GpuWindowGroupLimitingIterator, RankFunction, RankFunctionType, RowNumberFunction}
+import com.nvidia.spark.rapids.window.{GpuRank, GpuRowNumber}
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Ascending, ExprId, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Descending, ExprId, SortOrder}
+import org.apache.spark.sql.execution.window.{Final, Partial}
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -37,8 +39,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * Split-and-retry tests for GpuWindowGroupLimitingIterator. A SplitAndRetryOOM must not drop
  * rows: all rows kept by the rank limit are produced exactly once, and every produced batch is
  * counted in the output metrics.
- * The limit is large (100) so that every row survives the filter regardless of how the retry
- * framework splits the batch, so the expected output is simply all input rows.
+ * The default limit keeps all rows. Smaller limits exercise cross-batch state.
  */
 class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   private val taskId = 1L
@@ -60,7 +61,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
     RmmSpark.getAndResetNumSplitRetryThrow(taskId)
   }
 
-  private val partRef = GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "p")
+  private val partRef = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "p")
   private val ordRef = GpuBoundReference(1, LongType, nullable = false)(ExprId(1), "o")
 
   private def buildBatch(parts: Seq[Int], ords: Seq[Long]): ColumnarBatch = {
@@ -103,12 +104,12 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   }
 
   private class Harness(input: Iterator[ColumnarBatch], fn: RankFunctionType,
-      partitioned: Boolean) {
+      partitioned: Boolean, limit: Int = 100, carry: Boolean = false) {
     val numOutputBatches = new LocalGpuMetric
     val numOutputRows = new LocalGpuMetric
     val it = new GpuWindowGroupLimitingIterator(input,
       if (partitioned) Seq(partRef) else Seq.empty,
-      Seq(SortOrder(ordRef, Ascending)), fn, 100, numOutputBatches, numOutputRows)
+      Seq(SortOrder(ordRef, Ascending)), fn, limit, numOutputBatches, numOutputRows, carry)
     val out = ArrayBuffer[Long]()
     var batchesSeen = 0
 
@@ -148,6 +149,98 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   // Without PARTITION BY the whole input is one group, sorted by the order column.
   private val u1 = (Seq(1, 1, 1, 1), Seq(1L, 2L, 3L, 4L))
   private val u2 = (Seq(1, 1, 1, 1), Seq(5L, 6L, 7L, 8L))
+
+  test("only a partition-wide sort satisfying the complete partial row_number order can carry") {
+    val p = AttributeReference("p", LongType)()
+    val alias = GpuAlias(p, "o")()
+    val o = alias.toAttribute
+    val range = GpuRangeExec(0L, 10L, 1L, 1, Seq(p), 1024L)
+    val child = GpuProjectExec(List(p, alias), range)()
+    val order = Seq(SortOrder(o, Ascending))
+    val full = SortOrder(p, Ascending) +: order
+    val sorted = GpuSortExec(full, false, child, OutOfCoreSort)(full)
+    val exec = GpuWindowGroupLimitExec(Seq(p), order, GpuRowNumber, 2, Partial, sorted)
+    assert(exec.canCarryRowNumber)
+    assert(!exec.copy(mode = Final).canCarryRowNumber)
+    assert(!exec.copy(rankLikeFunction = GpuRank(Seq(o))).canCarryRowNumber)
+    assert(!exec.copy(child = child).canCarryRowNumber)
+    assert(!exec.copy(gpuOrderSpec = Seq(SortOrder(o, Descending))).canCarryRowNumber)
+    val byBatch = GpuSortExec(full, false, child, SortEachBatch)(full)
+    assert(!exec.copy(child = byBatch).canCarryRowNumber)
+    val noGroups = GpuSortExec(order, false, child, OutOfCoreSort)(order)
+    assert(exec.copy(gpuPartitionSpec = Seq.empty, child = noGroups).canCarryRowNumber)
+  }
+
+  test("row_number resumes a group, drops exhausted groups and keeps a fresh group") {
+    val last = (Seq(1, 2, 2, 2), Seq(9L, 10L, 11L, 12L))
+    withInput(u1, u2, last) { input =>
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 2, carry = true)
+      assertResult(Seq(1L, 2L, 10L, 11L))(h.drain())
+      h.assertMetrics()
+    }
+  }
+
+  test("row_number carries a null group across a one-row piece and an empty batch") {
+    TestUtils.withMockTaskContext(completesTask = true) {
+      val input = Seq(Seq(1L), Seq.empty[Long], Seq(2L, 3L), Seq(4L)).iterator.map { ords =>
+        withResource(new Table.TestBuilder()
+            .column(Seq.fill[Integer](ords.length)(null): _*)
+            .column(ords.map(Long.box): _*)
+            .build()) { tbl =>
+          GpuColumnVector.from(tbl, Array[DataType](IntegerType, LongType))
+        }
+      }
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 2, carry = true)
+      assertResult(Seq(1L, 2L))(h.drain())
+      h.assertMetrics()
+    }
+  }
+
+  test("a batch with many groups resets the carry before the next long run") {
+    val mixed = (Seq(1, 2, 3, 4), Seq(5L, 6L, 7L, 8L))
+    val more = (Seq(4, 4), Seq(9L, 10L))
+    val end = (Seq(4, 4), Seq(11L, 12L))
+    withInput(u1, mixed, more, end) { input =>
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 1, carry = true)
+      // The partial stage conservatively emits one extra candidate (9) after the reset.
+      // Carry resumes for the last piece, and the final window still selects 8 for group 4.
+      assertResult(Seq(1L, 6L, 7L, 8L, 9L))(h.drain())
+      h.assertMetrics()
+    }
+  }
+
+  test("row_number commits carry once per successful retry piece") {
+    withInput(u1, u2) { input =>
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 5, carry = true)
+      h.drainOne()
+      inject(0)
+      assertResult(Seq(1L, 2L, 3L, 4L, 5L))(h.drain())
+      assertSplit()
+      h.assertMetrics()
+    }
+  }
+
+  test("closing row_number early releases the tail and pending split pieces") {
+    withInput(u1, u2) { input =>
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 1, carry = true)
+      inject(0)
+      h.drainOne()
+      assertSplit()
+      assert(h.it.hasNext)
+      h.it.close()
+      h.it.close()
+      assert(!h.it.hasNext)
+      h.assertMetrics()
+    }
+  }
+
+  test("batch-only ordering keeps candidates from later batches") {
+    withInput(u2, u1) { input =>
+      val h = new Harness(input, RowNumberFunction, partitioned = true, limit = 1)
+      assertResult(Seq(5L, 1L))(h.drain())
+      h.assertMetrics()
+    }
+  }
 
   for {
     (fnName, fn) <- Seq[(String, RankFunctionType)](
