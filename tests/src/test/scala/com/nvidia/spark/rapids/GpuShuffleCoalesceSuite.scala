@@ -191,7 +191,8 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   private def runKudoShuffleTest(
       targetBatchSize: Long,
       minSplitSize: Option[Long] = None,
-      forceSplitRetry: Boolean = false): Unit = {
+      forceSplitRetry: Boolean = false,
+      expectMetadataSplit: Boolean = false): Unit = {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = createSparkConf()
     TestUtils.withGpuSparkSession(conf) { _ =>
@@ -212,6 +213,9 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
 
           // Simulate the full shuffle round-trip: serialize to stream, then deserialize back
           val serializedData = serializeBatchesToStream(serializedPartitions, dataTypes)
+          if (expectMetadataSplit) {
+            assert(serializedData.length <= targetBatchSize, "Payload must fit in a single batch")
+          }
           val kudoBatchesIter = deserializeStreamToIterator(serializedData, dataTypes)
 
           // Set up metrics and read options
@@ -220,6 +224,11 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
 
           // Get the coalescing iterator
           val coalesceIter = minSplitSize match {
+            case Some(minSize) if expectMetadataSplit =>
+              new KudoGpuShuffleCoalesceIterator(kudoBatchesIter, targetBatchSize, dataTypes,
+                  readOption = readOption, minSplitSize = minSize) {
+                override protected def poolHeadroom: Long = 0L
+              }
             case Some(minSize) =>
               GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
                 kudoBatchesIter, targetBatchSize, dataTypes, readOption, metricsMap,
@@ -240,7 +249,8 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
           val deserializedBatches = coalesceIter.toArray
 
           // Verify results
-          verifyAndCompareResults(deserializedBatches, originalBatch, dataTypes)
+          verifyAndCompareResults(deserializedBatches, originalBatch, dataTypes,
+            minBatchesExpected = if (expectMetadataSplit) 2 else 1)
 
           if (forceSplitRetry) {
             val retryCount = RmmSpark.getAndResetNumSplitRetryThrow(1)
@@ -255,6 +265,13 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   test("GPU kudo partitioning with deserialization") {
     // Use a small target size to prevent coalescing from combining partitions
     runKudoShuffleTest(targetBatchSize = 1000)
+  }
+
+  test("GPU Kudo splits on assembly metadata while preserving rows and nulls") {
+    // Two nonempty four-column tables need 576 bytes for the three scratch arrays alone.
+    // Each table fits individually in the 512-byte metadata budget.
+    runKudoShuffleTest(targetBatchSize = 4096, minSplitSize = Some(1L),
+      expectMetadataSplit = true)
   }
 
   test("GPU kudo partitioning with deserialization and split retry") {

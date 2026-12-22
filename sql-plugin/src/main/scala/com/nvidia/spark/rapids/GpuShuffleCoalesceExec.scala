@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
 import ai.rapids.cudf.{DeviceMemoryBuffer, HostMemoryBuffer, JCudfSerialization,
-  MemoryBuffer, NvtxColor, NvtxRange}
+  MemoryBuffer, NvtxColor, NvtxRange, Rmm}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric.{ASYNC_READ_TIME, SYNC_READ_TIME}
@@ -839,6 +839,61 @@ class KudoGpuShuffleCoalesceIterator(
   override protected val tableOperator:
     SerializedTableOperator[KudoSerializedTableColumn, ColumnarBatch] =
     new KudoGpuTableOperator(dataTypes)
+
+  // Limit the known assembly metadata separately from the payload used for split retries.
+  // One eighth of the target leaves headroom for the native column info and copy descriptors.
+  // Use the retry floor for small targets to avoid fragmenting tiny shuffles unnecessarily.
+  private val baseBudget = math.max(minSplitSizeForRetry, targetBatchSize / 8)
+  // The schema is fixed for the iterator. Read the first eligible table's header once.
+  private var metadataPerTable = 0L
+  private var baseTableLimit = -1L
+  private var tableLimit = -1L
+
+  // Consult the RMM tracker only when a batch would split due to metadata.
+  // The snapshot avoids a CUDA memory query while buffering on the host.
+  protected def poolHeadroom: Long = {
+    val pool = Rmm.getPoolSize
+    if (pool > 0) math.max(0L, pool - Rmm.getTotalBytesAllocated) else 0L
+  }
+
+  override protected def bufferNextBatch(): Unit = {
+    tableLimit = baseTableLimit
+    super.bufferNextBatch()
+  }
+
+  override protected def canAddToBatch(nextTable: KudoSerializedTableColumn): Boolean = {
+    super.canAddToBatch(nextTable) &&
+      (numTablesInBatch < tableLimit || checkTableLimit(nextTable))
+  }
+
+  // Dividing the budget first avoids overflow for large column counts and table counts.
+  // KudoGpuTableOperator stages a final end offset in addition to each table's own offset.
+  private def tablesForBudget(bytes: Long): Long =
+    (bytes - java.lang.Long.BYTES) / metadataPerTable
+
+  private def checkTableLimit(nextTable: KudoSerializedTableColumn): Boolean = {
+    if (baseTableLimit < 0) {
+      val header = nextTable.spillableKudoTable.header
+      val columns = header.getNumColumns
+      if (columns == 0) {
+        baseTableLimit = Long.MaxValue // Row-count-only batches bypass GPU assembly.
+      } else {
+        // shuffle_assemble.cu reserves three size_t arrays (sizes, source and destination
+        // offsets), each with validity, offset and data slots per flattened column and table.
+        val scratchPerTable = 3L * 3 * java.lang.Long.BYTES * columns
+        metadataPerTable = scratchPerTable + header.getSerializedSize + java.lang.Long.BYTES
+        baseTableLimit = tablesForBudget(baseBudget)
+      }
+      tableLimit = baseTableLimit
+    }
+    if (numTablesInBatch >= tableLimit && tableLimit == baseTableLimit &&
+        baseBudget < targetBatchSize) {
+      // Leave headroom for concurrent tasks, uncounted temporary allocations and output.
+      val budget = math.max(baseBudget, math.min(targetBatchSize, poolHeadroom / 16))
+      tableLimit = tablesForBudget(budget)
+    }
+    numTablesInBatch < tableLimit
+  }
 
   // Create the byte-size-based split policy after tableOperator is initialized
   override protected val splitPolicy: Option[
