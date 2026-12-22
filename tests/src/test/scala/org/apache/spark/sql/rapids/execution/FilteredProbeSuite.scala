@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import ai.rapids.cudf.{Rmm, Table}
+import ai.rapids.cudf.{ColumnVector, ColumnView, Rmm, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -90,6 +90,81 @@ class FilteredProbeSuite extends RmmSparkRetrySuiteBase {
           }
         }
       }
+    }
+  }
+
+  private def withProbeMap(check: LazySpillableGatherMap => Unit): Unit = {
+    val before = Rmm.getTotalBytesAllocated
+    def keys(rows: Int*): Table = new Table.TestBuilder().column(rows.map(Int.box): _*).build()
+    withResource(keys(2, 0, 2, 1, 0)) { left =>
+      withResource(keys(0, 1, 2)) { right =>
+        withResource(left.leftDistinctJoinGatherMap(right, false)) { matches =>
+          withResource(ColumnVector.fromInts(2, 5, 9)) { ids =>
+            withResource(FilteredProbeMap(matches, ids))(check)
+          }
+        }
+      }
+    }
+    assertResult(before)(Rmm.getTotalBytesAllocated)
+  }
+
+  private def values(view: ColumnView): Seq[Int] =
+    withResource(view.copyToHost()) { host =>
+      (0 until view.getRowCount.toInt).map(i => host.getInt(i))
+    }
+
+  test("output reads the sized mapping once, including a shorter prefix with duplicates") {
+    withProbeMap { map =>
+      Seq(3, 5).foreach { length =>
+        val owner = map.withColumnView(0, 5, forSizing = true)(_.asInstanceOf[ColumnVector])
+        assertResult(1)(owner.getRefCount)
+        map.withColumnView(0, length, forSizing = false) { output =>
+          assertResult(owner.getData.getAddress)(output.getData.getAddress)
+          assertResult(Seq(9, 2, 9, 5, 2).take(length))(values(output))
+        }
+        assertResult(0)(owner.getRefCount)
+      }
+    }
+  }
+
+  test("a changed start, a longer request and repeated sizing discard the previous mapping") {
+    withProbeMap { map =>
+      def size(): ColumnVector =
+        map.withColumnView(0, 2, forSizing = true)(_.asInstanceOf[ColumnVector])
+      val first = size()
+      val second = size()
+      assertResult(0)(first.getRefCount)
+      assertResult(Seq(2, 9))(map.withColumnView(1, 2, forSizing = false)(values))
+      assertResult(0)(second.getRefCount)
+      val third = size()
+      assertResult(Seq(9, 2, 9))(map.withColumnView(0, 3, forSizing = false)(values))
+      assertResult(0)(third.getRefCount)
+    }
+  }
+
+  test("a retry, spill or failed gather cannot keep a sized mapping alive") {
+    withProbeMap { map =>
+      def size(): ColumnVector =
+        map.withColumnView(0, 4, forSizing = true)(_.asInstanceOf[ColumnVector])
+      val checkpointed = size()
+      map.checkpoint()
+      assertResult(0)(checkpointed.getRefCount)
+      val restored = size()
+      map.restore()
+      assertResult(0)(restored.getRefCount)
+      val spilled = size()
+      map.allowSpilling()
+      assertResult(0)(spilled.getRefCount)
+      val failed = size()
+      intercept[IllegalStateException] {
+        map.withColumnView(0, 2, forSizing = false) { _ =>
+          throw new IllegalStateException("injected gather failure")
+        }
+      }
+      assertResult(0)(failed.getRefCount)
+      assertResult(Seq(9, 2))(map.withColumnView(0, 2, forSizing = false)(values))
+      // Simulate closing after the sizing stage without consuming the pending output.
+      assertResult(1)(size().getRefCount)
     }
   }
 
