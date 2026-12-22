@@ -399,6 +399,18 @@ abstract class AbstractProjectSplitIterator(iter: Iterator[ColumnarBatch],
     opTime: GpuMetric,
     numSplitsMetric: GpuMetric) extends Iterator[ColumnarBatch] {
   private[this] val pending = new scala.collection.mutable.Queue[SpillableColumnarBatch]()
+  private var cleanupRegistered = false
+
+  // Split pieces can outlive a consumer that stops early. Register only for tasks that split.
+  private def registerCleanup(): Unit = if (!cleanupRegistered) {
+    Option(TaskContext.get()).foreach { tc =>
+      onTaskCompletion(tc) {
+        pending.safeClose()
+        pending.clear()
+      }
+    }
+    cleanupRegistered = true
+  }
 
   override def hasNext: Boolean = pending.nonEmpty || iter.hasNext
 
@@ -425,6 +437,7 @@ abstract class AbstractProjectSplitIterator(iter: Iterator[ColumnarBatch],
           // this should never happen but it is here just in case
           require(cb.numCols() > 0,
             "About to perform cuDF table operations with a rows-only batch.")
+          registerCleanup()
           numSplitsMetric += numSplits - 1
           val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           val schema = sb.dataTypes

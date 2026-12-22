@@ -21,11 +21,14 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.RmmSpark
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial, PartialMerge}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuAggregateFunction,
   GpuBasicMax, GpuBasicMin, GpuBasicSum, GpuCount}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -44,6 +47,16 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
   private val sum = partial(GpuBasicSum(value, LongType, failOnErrorOverride = false))
   private val functions = Seq(count, sum, partial(GpuBasicMin(value)), partial(GpuBasicMax(value)),
     partial(GpuCount(Seq(GpuLiteral(1, IntegerType)))))
+
+  test("the strategy is opt-in and validates the configured mode") {
+    val conf = new SQLConf()
+    val setting = RapidsConf.PARTIAL_WINDOW_MODE
+    assertResult("sort")(setting.get(conf))
+    conf.setConfString(setting.key, "AUTO")
+    assertResult("auto")(setting.get(conf))
+    conf.setConfString(setting.key, "unknown")
+    intercept[IllegalArgumentException](setting.get(conf))
+  }
 
   test("window budget takes a quarter of positive headroom up to 384 MiB") {
     assertResult(0L)(GpuPartialWindow.budget(Long.MinValue))
@@ -168,6 +181,26 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
     assertResult(3L)(all("NUM_HASH_WINDOWS").value)
     assertResult(0L)(all("NUM_WINDOW_FALLBACKS").value)
     assertResult(before)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("task completion releases pre-split pieces after an early stop") {
+    val before = Rmm.getTotalBytesAllocated
+    SparkSession.builder().master("local[1]").appName("GpuPartialWindowSuite").getOrCreate()
+    val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+    TrampolineUtil.setTaskContext(context)
+    try {
+      val pieces = new AbstractProjectSplitIterator(Iterator(batch(0)), NoopMetric, NoopMetric) {
+        override def calcNumSplits(cb: ColumnarBatch): Int = 3
+      }
+      withResource(pieces.next())(cb => assertResult(4)(cb.numRows()))
+      assert(pieces.hasNext)
+      context.markTaskComplete()
+      assert(!pieces.hasNext)
+      assertResult(before)(Rmm.getTotalBytesAllocated)
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+      ScalableTaskCompletion.reset()
+    }
   }
 
   test("zero headroom falls back without losing rows or double counting") {
