@@ -22,9 +22,31 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims.parquet
 
-import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData}
+import com.nvidia.spark.rapids.Arm.withResource
+import org.apache.parquet.ParquetReadOptions
+import org.apache.parquet.format.converter.ParquetMetadataConverter.MetadataFilter
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ParquetMetadata}
+import org.apache.parquet.io.InputFile
 
 object GpuParquetUtilsShims {
+
+  /** Reads in-memory footers, which use Parquet's defaults rather than a file system config. */
+  private[rapids] final class FooterReader {
+    // Creating a builder can load Hadoop's default XML resources. Do this once per handler.
+    private val builder = ParquetReadOptions.builder()
+
+    def read(input: InputFile, filter: MetadataFilter): ParquetMetadata = {
+      // Parallel footer workers share the handler. Snapshot the split filter under the lock
+      // and keep the stream and footer parsing independent for each worker.
+      val options = builder.synchronized {
+        builder.withMetadataFilter(filter).build()
+      }
+      withResource(input.newStream()) { stream =>
+        ParquetFileReader.readFooter(input, options, stream)
+      }
+    }
+  }
 
   /**
    * Sets the given row index offset on the BlockMetaData.

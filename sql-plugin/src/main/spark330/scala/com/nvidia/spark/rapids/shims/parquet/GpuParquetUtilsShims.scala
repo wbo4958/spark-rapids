@@ -19,9 +19,19 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims.parquet
 
-import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData}
+import org.apache.parquet.format.converter.ParquetMetadataConverter.MetadataFilter
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ParquetMetadata}
+import org.apache.parquet.io.InputFile
 
 object GpuParquetUtilsShims {
+
+  /** Parquet 1.12.2 keeps the overload accepting explicit read options private. */
+  private[rapids] final class FooterReader {
+    @scala.annotation.nowarn("msg=method readFooter in class ParquetFileReader is deprecated")
+    def read(input: InputFile, filter: MetadataFilter): ParquetMetadata =
+      ParquetFileReader.readFooter(input, filter)
+  }
 
   /**
    * Sets the given row index offset on the BlockMetaData. No-op for Spark 3.3.x.
