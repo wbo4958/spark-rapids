@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.lang.reflect.InvocationTargetException
+
 import scala.collection.mutable
 
 import ai.rapids.cudf
@@ -73,6 +75,32 @@ private[rapids] object GpuPartialWindow {
 
   private case class Result(batch: SpillableColumnarBatch, metric: String)
 
+  // Older JNI distributions do not export these entry points. Resolve once per executor
+  // and preserve the original RMM exception type for the outer retry loop.
+  private class NativeWindow(name: String) {
+    private lazy val method = try {
+      val cls = Class.forName(s"com.nvidia.spark.rapids.jni.$name")
+      Some(cls.getMethod("aggregate", classOf[Array[cudf.Table]], classOf[Int],
+        classOf[Array[Int]], classOf[Int]))
+    } catch {
+      case _: ClassNotFoundException | _: NoSuchMethodException => None
+    }
+
+    def apply(tables: Array[cudf.Table], numKeys: Int, ops: Array[Int]): Option[cudf.Table] = {
+      val capacity = tables.map(_.getRowCount).sum.toInt
+      method.flatMap { m =>
+        try {
+          Option(m.invoke(null, tables, Int.box(numKeys), ops, Int.box(capacity))
+            .asInstanceOf[cudf.Table])
+        } catch {
+          case e: InvocationTargetException => throw e.getCause
+        }
+      }
+    }
+  }
+
+  private val stream = new NativeWindow("StreamingGroupBy")
+
   // Resolve the input once per task. cuDF widens INT32 sums to INT64 and can count all
   // rows on any input column, including a nullable key. Neither needs an input projection.
   private class Layout(
@@ -86,18 +114,21 @@ private[rapids] object GpuPartialWindow {
       case a: AttributeReference => index(a)
       case _: GpuLiteral => keyIndices.head
     }).toArray
-    private val aggregations = aggs.zip(indices).map { case (e, ordinal) =>
-      val agg = e.aggregateFunction match {
-        case c: GpuCount =>
-          val policy = if (c.children.head.isInstanceOf[GpuLiteral]) {
-            cudf.NullPolicy.INCLUDE
-          } else {
-            cudf.NullPolicy.EXCLUDE
-          }
-          cudf.GroupByAggregation.count(policy)
-        case _: GpuBasicSum => cudf.GroupByAggregation.sum()
-        case _: GpuBasicMin => cudf.GroupByAggregation.min()
-        case _: GpuBasicMax => cudf.GroupByAggregation.max()
+    // Operation IDs are shared with the JNI wrappers.
+    private val ops = aggs.map(_.aggregateFunction match {
+      case c: GpuCount if c.children.head.isInstanceOf[GpuLiteral] => 4
+      case _: GpuCount => 0
+      case _: GpuBasicSum => 1
+      case _: GpuBasicMin => 2
+      case _: GpuBasicMax => 3
+    }).toArray
+    private lazy val aggregations = ops.zip(indices).map { case (op, ordinal) =>
+      val agg = op match {
+        case 0 => cudf.GroupByAggregation.count(cudf.NullPolicy.EXCLUDE)
+        case 1 => cudf.GroupByAggregation.sum()
+        case 2 => cudf.GroupByAggregation.min()
+        case 3 => cudf.GroupByAggregation.max()
+        case 4 => cudf.GroupByAggregation.count(cudf.NullPolicy.INCLUDE)
       }
       agg.onColumn(ordinal)
     }
@@ -123,7 +154,29 @@ private[rapids] object GpuPartialWindow {
       }
     }
 
+    private def nativeAggregate(
+        tables: Seq[cudf.Table],
+        backend: NativeWindow,
+        metric: String): Option[Result] = {
+      val columns = keyIndices ++ indices
+      // Table retains each column. Repeated operations on one column only share a view.
+      withResource(tables.safeMap(t => new cudf.Table(columns.map(t.getColumn): _*))) { inputs =>
+        backend(inputs.toArray, keyIndices.length, ops).map { table =>
+          val output = withResource(table)(wrap)
+          Result(SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY), metric)
+        }
+      }
+    }
+
     def aggregate(tables: Seq[cudf.Table], mode: String): Result = {
+      val native = mode match {
+        case "stream" => nativeAggregate(tables, stream, "NUM_STREAM_WINDOWS")
+        case _ => None
+      }
+      native.getOrElse(localAggregate(tables, mode))
+    }
+
+    private def localAggregate(tables: Seq[cudf.Table], mode: String): Result = {
       val output = withResource(cudf.Table.concatenate(tables: _*)) { joined =>
         if (mode == "unfused") {
           withResource(GpuColumnVector.from(joined, attrs.map(_.dataType).toArray)) { cb =>
