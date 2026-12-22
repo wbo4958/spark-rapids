@@ -34,7 +34,8 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, ExprId, If, NamedExpression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference,
+  AttributeSeq, AttributeSet, Expression, ExprId, If, NamedExpression, SessionWindow, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, UnspecifiedDistribution}
@@ -43,7 +44,8 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression,
+  GpuBasicMax, GpuBasicMin, GpuBasicSum, GpuCount}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -485,19 +487,29 @@ class AggHelper(
   }
 
   def aggregateWithoutCombine(metrics: GpuHashAggregateMetrics,
-      preProcessed: Iterator[SpillableColumnarBatch]): Iterator[SpillableColumnarBatch] = {
+      preProcessed: Iterator[SpillableColumnarBatch],
+      adaptive: Option[AdaptivePartialAggregation] = None): Iterator[SpillableColumnarBatch] = {
     val computeAggTime = metrics.computeAggTime
     val opTime = metrics.opTime
     val numAggs = metrics.numAggOps
     preProcessed.flatMap { sb =>
+      // Keep the same sampling decision throughout retries and splits of this input.
+      val candidate = adaptive.filter(_.shouldBypass)
       withRetry(sb, splitSpillableInHalfByRows) { preProcessedAttempt =>
         NvtxIdWithMetrics(NvtxRegistry.COMPUTE_AGGREGATE, computeAggTime, opTime) {
           withResource(preProcessedAttempt.getColumnarBatch()) { cb =>
-            SpillableColumnarBatch(
-              aggregate(cb, numAggs),
-              SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+            val bypass = candidate.filter(_.sampleRetainsKeys(cb))
+            val result = bypass match {
+              case Some(policy) => policy.singletonBuffers(cb)
+              case None => aggregate(cb, numAggs)
+            }
+            val output = SpillableColumnarBatch(result, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+            (cb.numRows(), output, bypass.isDefined)
           }
         }
+      }.map { case (rows, result, bypassed) =>
+        adaptive.foreach(_.record(rows, result.numRows(), bypassed))
+        result
       }
     }
   }
@@ -669,7 +681,8 @@ object GpuAggregateIterator extends Logging {
   def computeAggregateWithoutPreprocessAndClose(
       metrics: GpuHashAggregateMetrics,
       inputBatches: Iterator[ColumnarBatch],
-      helper: AggHelper): Iterator[SpillableColumnarBatch] = {
+      helper: AggHelper,
+      adaptive: Option[AdaptivePartialAggregation] = None): Iterator[SpillableColumnarBatch] = {
     val computeAggTime = metrics.computeAggTime
     val opTime = metrics.opTime
     // 1) a pre-processing step required before we go into the cuDF aggregate, This has already
@@ -683,7 +696,7 @@ object GpuAggregateIterator extends Logging {
 
     // 2) perform the aggregation
     // OOM retry means we could get a list of batches
-    val aggregatedSpillable = helper.aggregateWithoutCombine(metrics, spillableInput)
+    val aggregatedSpillable = helper.aggregateWithoutCombine(metrics, spillableInput, adaptive)
 
     // 3) a post-processing step required in some scenarios, casting or picking
     // apart a struct
@@ -743,16 +756,140 @@ object GpuAggregateIterator extends Logging {
   }
 }
 
+/** A grouped partial can emit one mergeable buffer per row once the merge pass opts out. */
+private[rapids] object AdaptivePartialAggregation {
+  val BypassedRows = "NUM_BYPASSED_AGG_ROWS"
+
+  private def integral(dataType: DataType): Boolean = dataType match {
+    case ByteType | ShortType | IntegerType | LongType => true
+    case _ => false
+  }
+
+  private def supported(expr: GpuAggregateExpression): Boolean = {
+    expr.mode == Partial && !expr.isDistinct && expr.filter.isEmpty &&
+      (expr.aggregateFunction match {
+        case count: GpuCount => count.children.length == 1
+        case min: GpuBasicMin => integral(min.dataType)
+        case max: GpuBasicMax => integral(max.dataType)
+        case sum: GpuBasicSum =>
+          integral(sum.child.dataType) && sum.dataType == LongType && !sum.needsLongOverflowCheck
+        case _ => false
+      })
+  }
+
+  def create(
+      keys: Seq[NamedExpression],
+      aggregates: Seq[GpuAggregateExpression],
+      allowDuplicates: Boolean,
+      skipRatio: Double,
+      bypassedRows: GpuMetric): Option[AdaptivePartialAggregation] = {
+    // For fixed-width keys and buffers the payload retention ratio is the row ratio.
+    // A variable-width key can retain many rows while eliminating most of the bytes.
+    if (allowDuplicates && skipRatio < 1 && keys.nonEmpty &&
+        keys.forall(k => integral(k.dataType) || k.dataType == DateType ||
+          k.dataType == TimestampType) &&
+        aggregates.nonEmpty && aggregates.forall(supported)) {
+      val countColumns = aggregates.zipWithIndex.collect {
+        case (a, i) if a.aggregateFunction.isInstanceOf[GpuCount] => keys.length + i
+      }.toSet
+      Some(new AdaptivePartialAggregation(keys.length, countColumns,
+        math.max(0.95, skipRatio), bypassedRows))
+    } else {
+      None
+    }
+  }
+}
+
+private[rapids] final class AdaptivePartialAggregation(
+    numKeys: Int,
+    countColumns: Set[Int],
+    minRetention: Double,
+    bypassedRows: GpuMetric) {
+  private var mergingSkipped = false
+  private var sampledRows = 0L
+  private var sampledBatches = 0L
+  private var remaining = 0
+  private var warmedUp = false
+
+  // Only the concatenation path permits duplicate keys within the same output batch.
+  def skipMerge(): Unit = mergingSkipped = true
+
+  def shouldBypass: Boolean = mergingSkipped && remaining > 0
+
+  // Only successful attempts are observed. A failed retry never contributes rows.
+  def record(input: Int, output: Int, bypassed: Boolean): Unit = {
+    if (input > 0) {
+      if (bypassed) {
+        bypassedRows += input
+        remaining = math.max(0, remaining - 1)
+      } else if (output < minRetention * input) {
+        sampledRows = 0
+        sampledBatches = 0
+        remaining = 0
+        warmedUp = false
+      } else {
+        sampledRows += input
+        sampledBatches += 1
+        // Require two high-retention observations and enough rows to amortize the decision.
+        // Recheck after one bypass, then after at most three as long as retention stays high.
+        if (sampledRows >= 100000 && sampledBatches >= 2) {
+          remaining = if (warmedUp) 3 else 1
+          warmedUp = true
+        }
+      }
+    }
+  }
+
+  // A sudden drop in cardinality could otherwise send several ungrouped batches through
+  // the shuffle. Bound the extra work to a small key-only prefix on candidate batches.
+  def sampleRetainsKeys(projected: ColumnarBatch): Boolean = {
+    val sampleRows = 1024
+    if (projected.numRows() <= sampleRows) {
+      true
+    } else {
+      withResource((0 until numKeys).safeMap { i =>
+        projected.column(i).asInstanceOf[GpuColumnVector].getBase.subVector(0, sampleRows)
+      }) { keys =>
+        withResource(new cudf.Table(keys: _*)) { table =>
+          table.distinctCount() >= minRetention * sampleRows
+        }
+      }
+    }
+  }
+
+  def singletonBuffers(projected: ColumnarBatch): ColumnarBatch = {
+    // The input projection already widened SUM and evaluated every key and argument.
+    // COUNT needs the same INT32 validity indicator as a one-row cuDF group. The usual
+    // post-update projection converts it to Spark's Long buffer.
+    if (countColumns.isEmpty) {
+      GpuColumnVector.incRefCounts(projected)
+    } else {
+      val columns = (0 until projected.numCols()).safeMap { i =>
+        val col = projected.column(i).asInstanceOf[GpuColumnVector]
+        if (countColumns.contains(i)) {
+          withResource(col.getBase.isNotNull) { valid =>
+            GpuColumnVector.from(valid.castTo(cudf.DType.INT32), IntegerType)
+          }
+        } else {
+          col.incRefCount()
+        }
+      }
+      new ColumnarBatch(columns.toArray[ColumnVector], projected.numRows())
+    }
+  }
+}
+
 object GpuAggFirstPassIterator {
   def apply(cbIter: Iterator[ColumnarBatch],
       aggHelper: AggHelper,
-      metrics: GpuHashAggregateMetrics
+      metrics: GpuHashAggregateMetrics,
+      adaptive: Option[AdaptivePartialAggregation] = None
   ): Iterator[SpillableColumnarBatch] = {
     val preprocessProjectIter = cbIter.map { cb =>
       val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
       aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
     }
-    computeAggregateWithoutPreprocessAndClose(metrics, preprocessProjectIter, aggHelper)
+    computeAggregateWithoutPreprocessAndClose(metrics, preprocessProjectIter, aggHelper, adaptive)
   }
 }
 
@@ -908,6 +1045,7 @@ object GpuAggFinalPassIterator {
  * @param allowNonFullyAggregatedOutput if allowed to skip third pass Agg
  * @param skipAggPassReductionRatio skip if the ratio of rows after a pass is bigger than this value
  * @param localInputRowsCount metric to track the number of input rows processed locally
+ * @param adaptive first-pass policy enabled only when the merge chooses concatenation
  */
 class GpuMergeAggregateIterator(
     firstPassIter: CloseableBufferedIterator[SpillableColumnarBatch],
@@ -923,7 +1061,8 @@ class GpuMergeAggregateIterator(
     allowNonFullyAggregatedOutput: Boolean,
     skipAggPassReductionRatio: Double,
     localInputRowsCount: LocalGpuMetric,
-    allMetrics: Map[String, GpuMetric]
+    allMetrics: Map[String, GpuMetric],
+    adaptive: Option[AdaptivePartialAggregation] = None
 )
   extends Iterator[ColumnarBatch] with AutoCloseable with Logging {
   private[this] val isReductionOnly = groupingExpressions.isEmpty
@@ -994,6 +1133,7 @@ class GpuMergeAggregateIterator(
             s"$firstPassReductionRatioEstimate")
           // if so, skip any aggregation, return the origin batch directly
 
+          adaptive.foreach(_.skipMerge())
           realIter = Some(ConcatIterator(firstPassIter, configuredTargetBatchSize))
           metrics.numTasksSkippedAgg += 1
           return realIter.get.next()
@@ -1148,9 +1288,10 @@ object GpuBaseAggregateMeta {
   /**
    * Whether an aggregate may emit the same grouping key in more than one output row.
    *
-   * Two GPU shortcuts produce such non-fully-aggregated output:
-   *  - skip-pass aggregation (`spark.rapids.sql.agg.skipAggPassReductionRatio`) returns the
-   *    first-pass result of each batch without merging batches together;
+   * The following shortcuts can produce such non-fully-aggregated output:
+   *  - skip-pass aggregation (`spark.cudf.sql.agg.skipAggPassReductionRatio`) returns the
+   *    first-pass results without merging batches. Eligible high-retention partials may also
+   *    emit one buffer per input row after the first pass has observed the reduction ratio.
    *  - single-pass partial sort aggregation sorts the input and aggregates each sorted batch
    *    independently, so a key that spans a batch boundary is emitted once per batch.
    *
@@ -1373,11 +1514,14 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
 
   override def convertToGpu(): GpuExec = {
     lazy val aggModes = agg.aggregateExpressions.map(_.mode).toSet
-    // Both skip-pass and single-pass partial sort aggregation can emit a grouping key more than
-    // once, so both use the same eligibility check. See
+    // The hash and sort shortcuts can emit a grouping key more than once and share the same
+    // eligibility check. See
     // GpuBaseAggregateMeta.allowNonFullyAggregatedOutput for which stages may do that.
-    lazy val allowNonFullyAggregatedOutput = GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(
-      aggModes, aggRequiredChildDistributionExpressions)
+    // A streaming state store or session merge can consume a Partial stage directly.
+    lazy val allowNonFullyAggregatedOutput = !agg.isStreaming &&
+      !agg.groupingExpressions.exists(_.metadata.contains(SessionWindow.marker)) &&
+      GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(
+        aggModes, aggRequiredChildDistributionExpressions)
     // Single-pass partial sort needs grouping keys to sort on. A reduction has one output row.
     lazy val canUsePartialSortAgg =
       allowNonFullyAggregatedOutput && agg.groupingExpressions.nonEmpty
@@ -2092,6 +2236,8 @@ case class GpuHashAggregateExec(
     SORT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_SORT_TIME),
     REPARTITION_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_REPARTITION_TIME),
     "NUM_AGGS" -> createMetric(DEBUG_LEVEL, "num agg operations"),
+    AdaptivePartialAggregation.BypassedRows ->
+      createMetric(MODERATE_LEVEL, "rows bypassing first-pass partial grouping"),
     "NUM_PRE_SPLITS" -> createMetric(DEBUG_LEVEL, "num pre splits"),
     "NUM_TASKS_SINGLE_PASS" -> createMetric(MODERATE_LEVEL, "number of single pass tasks"),
     "HEURISTIC_TIME" -> createNanoTimingMetric(DEBUG_LEVEL, "time in heuristic"),
@@ -2356,13 +2502,17 @@ class DynamicGpuPartialAggregateIterator(
 
     val localInputRowsMetrics = new LocalGpuMetric
 
+    val adaptive = AdaptivePartialAggregation.create(groupingExprs, aggregateExprs,
+      allowNonFullyAggregatedOutput, skipAggPassReductionRatio,
+      allMetrics.getOrElse(AdaptivePartialAggregation.BypassedRows, NoopMetric))
     val firstPassIter = GpuAggFirstPassIterator(
       splitInputIter.map(cb => {
         localInputRowsMetrics += cb.numRows()
         cb
       }),
       preProcessAggHelper,
-      metrics)
+      metrics,
+      adaptive)
 
     val mergeIter = new GpuMergeAggregateIterator(
       new CloseableBufferedIterator(firstPassIter),
@@ -2378,7 +2528,8 @@ class DynamicGpuPartialAggregateIterator(
       allowNonFullyAggregatedOutput,
       skipAggPassReductionRatio,
       localInputRowsMetrics,
-      allMetrics
+      allMetrics,
+      adaptive
     )
 
     GpuAggFinalPassIterator.makeIter(mergeIter, postBoundReferences, metrics)
