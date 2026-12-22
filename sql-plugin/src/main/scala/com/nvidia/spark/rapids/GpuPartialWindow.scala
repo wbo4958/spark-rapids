@@ -78,13 +78,16 @@ private[rapids] object GpuPartialWindow {
   // Older JNI distributions do not export these entry points. Resolve once per executor
   // and preserve the original RMM exception type for the outer retry loop.
   private class NativeWindow(name: String) {
+    @volatile private var unavailable = false
     private lazy val method = try {
       val cls = Class.forName(s"com.nvidia.spark.rapids.jni.$name")
       Some(cls.getMethod("aggregate", classOf[Array[cudf.Table]], classOf[Int],
         classOf[Array[Int]], classOf[Int]))
     } catch {
-      case _: ClassNotFoundException | _: NoSuchMethodException => None
+      case _: ClassNotFoundException | _: NoSuchMethodException | _: UnsatisfiedLinkError => None
     }
+
+    def available: Boolean = !unavailable && method.isDefined
 
     def apply(tables: Array[cudf.Table], numKeys: Int, ops: Array[Int]): Option[cudf.Table] = {
       val capacity = tables.map(_.getRowCount).sum.toInt
@@ -93,6 +96,10 @@ private[rapids] object GpuPartialWindow {
           Option(m.invoke(null, tables, Int.box(numKeys), ops, Int.box(capacity))
             .asInstanceOf[cudf.Table])
         } catch {
+          case e: InvocationTargetException if e.getCause.isInstanceOf[UnsatisfiedLinkError] =>
+            // A rolling deployment can have new Java wrappers and an older shared library.
+            unavailable = true
+            None
           case e: InvocationTargetException => throw e.getCause
         }
       }
@@ -159,6 +166,7 @@ private[rapids] object GpuPartialWindow {
         tables: Seq[cudf.Table],
         backend: NativeWindow,
         metric: String): Option[Result] = {
+      if (!backend.available) return None
       val columns = keyIndices ++ indices
       // Table retains each column. Repeated operations on one column only share a view.
       withResource(tables.safeMap(t => new cudf.Table(columns.map(t.getColumn): _*))) { inputs =>
@@ -184,8 +192,10 @@ private[rapids] object GpuPartialWindow {
           withResource(GpuColumnVector.from(joined, attrs.map(_.dataType).toArray)) { cb =>
             withResource(helper.preStepBound.project(cb))(helper.performGroupByAggregation)
           }
+        } else if (mode == "partition") {
+          partitioned(joined)
         } else {
-          if (mode == "partition") partitioned(joined) else withResource(hash(joined))(wrap)
+          withResource(hash(joined))(wrap)
         }
       }
       Result(SpillableColumnarBatch(output, SpillPriorities.ACTIVE_BATCHING_PRIORITY),
@@ -265,7 +275,7 @@ private[rapids] object GpuPartialWindow {
         val window = takeWindow()
         if (window.size < 2) return ordinary()
         val result = try {
-          withRetryNoSplit[Result] {
+          val grouped = withRetryNoSplit[Result] {
             withResource(new MetricRange(metrics.computeAggTime, metrics.opTime)) { _ =>
               withResource(window.safeMap(_.getColumnarBatch())) { batches =>
                 withResource(batches.safeMap(GpuColumnVector.from)) { tables =>
@@ -274,6 +284,10 @@ private[rapids] object GpuPartialWindow {
               }
             }
           }
+          val processed = withResource(new MetricRange(metrics.computeAggTime, metrics.opTime)) {
+            _ => helper.postProcess(grouped.batch, metrics)
+          }
+          Result(processed, grouped.metric)
         } catch {
           case _: GpuSplitAndRetryOOM | _: CpuSplitAndRetryOOM => return ordinary()
         }
@@ -283,7 +297,7 @@ private[rapids] object GpuPartialWindow {
         record(result.metric)
         if (mode != "unfused") record("NUM_FUSED_WINDOWS")
         metrics.numAggOps += 1
-        helper.postProcess(result.batch, metrics)
+        result.batch
       }
 
       override def close(): Unit = if (!closed) {

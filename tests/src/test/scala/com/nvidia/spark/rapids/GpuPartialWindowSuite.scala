@@ -146,7 +146,7 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
     assertResult(expected)(merged)
   }
 
-  for (mode <- Seq("hash", "unfused", "partition", "auto")) {
+  for (mode <- Seq("hash", "unfused", "partition", "auto", "dense", "stream")) {
     test(s"$mode preserves composite null keys, all-null groups and widened sums") {
       val before = Rmm.getTotalBytesAllocated
       val all = counters
@@ -156,6 +156,18 @@ class GpuPartialWindowSuite extends RmmSparkRetrySuiteBase {
       if (mode == "partition") assert(all("NUM_PARTITION_WINDOWS").value > 0)
       assertResult(before)(Rmm.getTotalBytesAllocated)
     }
+  }
+
+  test("an oversized next batch stays queued and each window gets a fresh budget") {
+    val before = Rmm.getTotalBytesAllocated
+    val all = counters
+    // Three ten-row batches fit, but the fourth must become the next window's first batch.
+    val headroom = 4L * 30 * (64 + 2 * 12 + 24 * functions.size)
+    withResource(window(Iterator.range(0, 8).map(batch), "hash", all, headroom))(verify(_, 8))
+    assertResult(8L)(all("NUM_WINDOW_BATCHES").value)
+    assertResult(3L)(all("NUM_HASH_WINDOWS").value)
+    assertResult(0L)(all("NUM_WINDOW_FALLBACKS").value)
+    assertResult(before)(Rmm.getTotalBytesAllocated)
   }
 
   test("zero headroom falls back without losing rows or double counting") {
