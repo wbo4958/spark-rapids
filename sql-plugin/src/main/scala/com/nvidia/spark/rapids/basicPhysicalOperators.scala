@@ -1292,13 +1292,40 @@ object GpuFilter {
 
   private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
-    withResource(boundCondition.project(cb)) { filterBatch =>
-      val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
-      // If  filter is a noop then return a None for the mask
-      if (allEntriesAreTrue(filterMask)) {
-        None
-      } else {
-        Some(filterMask.getBase.incRefCount())
+    // Only a single tier binds references directly to this batch. For an AND of IS NOT NULL
+    // checks, cuDF's cached null counts tell us whether any row must be dropped, avoiding a
+    // device reduction and a synchronous scalar read. Inspect each retry's actual batch.
+    var withNulls = Option.empty[GpuColumnVector]
+    var multiple = false
+    def checkInputs(expr: Expression): Boolean = expr match {
+      case org.apache.spark.sql.rapids.GpuAnd(left, right) =>
+        checkInputs(left) && checkInputs(right)
+      case GpuIsNotNull(GpuBoundReference(index, _, _)) =>
+        val col = cb.column(index).asInstanceOf[GpuColumnVector]
+        val count = col.numNulls()
+        if (count > 0) {
+          if (withNulls.exists(_ ne col)) multiple = true
+          withNulls = Some(col)
+        }
+        count >= 0
+      case _ => false
+    }
+    val known = boundCondition.exprTiers match {
+      case Seq(Seq(expr)) => checkInputs(expr)
+      case _ => false
+    }
+    if (known && !multiple) {
+      // With zero nullable inputs the caller retains the batch. With one, transfer the mask
+      // to doFilter, which owns and closes it.
+      withNulls.map(_.getBase.isNotNull)
+    } else {
+      withResource(boundCondition.project(cb)) { filterBatch =>
+        val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+        if (!known && allEntriesAreTrue(filterMask)) {
+          None
+        } else {
+          Some(filterMask.getBase.incRefCount())
+        }
       }
     }
   }
